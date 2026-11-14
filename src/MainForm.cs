@@ -17,10 +17,20 @@ namespace NetworkRecovery
         readonly Color accent = Theme.Accent;
         readonly bool preview;
         readonly float scale;
+        // The scroller holds everything except the footer; the footer is pinned below it whenever it fits,
+        // so "儲存並啟用" never needs scrolling on a normal-sized window.
+        readonly Panel scroller = new Panel();
+        readonly Panel footerHost = new Panel();
         readonly Panel content = new Panel();
         TableLayoutPanel root;
         TableLayoutPanel body;
         TableLayoutPanel footerPanel;
+        const int BodyRow = 2, FooterRow = 4, SpacerRow = 5;
+        bool footerPinned;
+        bool setupCollapsed;
+        bool resizing;
+        readonly Label setupSummary = new WrapLabel();
+        readonly ThemedButton toggleSetup = new ThemedButton();
         Card flowCard;
         FlowLayoutPanel linkPanel;
         Card adapterCard;
@@ -64,7 +74,7 @@ namespace NetworkRecovery
             SuspendLayout();
             preview = previewMode;
             scale = Theme.Scale;
-            Text = "Network Recovery · 連線守護";
+            Text = "Network Recovery v" + ProductVersion + " · 連線守護";
             Icon = AppIcons.Application;
             Font = Theme.Font(9F, FontStyle.Regular);
             Theme.ApplyWindow(this);
@@ -73,18 +83,28 @@ namespace NetworkRecovery
             ClientSize = new Size(S(1000), S(720));
             MinimumSize = new Size(S(360), S(300));
             StartPosition = FormStartPosition.CenterScreen;
-            AutoScroll = true;
-            content.Location = Point.Empty;
+            scroller.Dock = DockStyle.Fill; scroller.AutoScroll = true; scroller.BackColor = Theme.Background;
+            Theme.ApplyScrollTheme(scroller, "DarkMode_Explorer");
+            footerHost.Dock = DockStyle.Bottom; footerHost.BackColor = Theme.Background; footerHost.Visible = false;
+            footerHost.Paint += delegate(object sender, PaintEventArgs e) {
+                using (Pen line = new Pen(Theme.Line)) e.Graphics.DrawLine(line, 0, 0, footerHost.Width, 0);
+            };
+            content.Location = Point.Empty; content.Margin = Padding.Empty;
             content.Size = ClientSize;
-            Controls.Add(content);
+            scroller.Controls.Add(content);
+            // Docking runs from the back of the collection, so the footer claims the bottom before the scroller fills the rest.
+            Controls.Add(scroller); Controls.Add(footerHost);
             content.SuspendLayout();
             BuildLayout();
             content.ResumeLayout(true);
             ResumeLayout(false);
             adapters.SelectedIndexChanged += delegate { if (!populating) AdapterChanged(); };
             adapters.SizeChanged += delegate { FitAdapterColumns(); };
+            adapters.ClientSizeChanged += delegate { FitAdapterColumns(); };
             networks.SelectedIndexChanged += delegate { if (!loading) NetworkChanged(); };
             reconnect.CheckedChanged += delegate { UpdateWifiControls(); };
+            toggleSetup.Click += delegate { SetCollapsed(!setupCollapsed, true); };
+            scroller.Scroll += delegate { if (footerPinned) FitFooter(); };
             showPassword.CheckedChanged += delegate { password.UseSystemPasswordChar = !showPassword.Checked; };
             replacePassword.CheckedChanged += delegate { password.Clear(); UpdateWifiControls(); if (password.Visible) password.Focus(); };
             refreshAdapters.Click += delegate { LoadAdapters(); };
@@ -97,8 +117,6 @@ namespace NetworkRecovery
             Shown += delegate
             {
                 if (preview) { PopulatePreview(); return; }
-                try { saved = AppInstaller.LoadConfig(); }
-                catch (Exception ex) { ShowNotice(ex.Message, true); }
                 countryGuard.Checked = saved != null && saved.CountryProcessGuard;
                 guardNames = CountryProcessGuard.EffectiveNames(saved); UpdateGuardTargets();
                 LoadAdapters(); RefreshStatus(); statusTimer.Start();
@@ -113,11 +131,20 @@ namespace NetworkRecovery
 
         protected override void OnLoad(EventArgs e)
         {
-            // Never open larger than the usable desktop; smaller windows scroll instead of overlapping.
-            Rectangle area = Screen.FromControl(this).WorkingArea;
-            Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
-            Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+            // An existing configuration opens with the network cards folded away; first-time setup shows them.
+            if (!preview)
+            {
+                try { saved = AppInstaller.LoadConfig(); }
+                catch (Exception ex) { ShowNotice(ex.Message, true); }
+                SetCollapsed(saved != null, false);
+            }
             layoutReady = true;
+            ResizeContent();
+            // Open tall enough to show everything without scrolling, but never larger than the usable desktop.
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int wanted = Height - ClientSize.Height + RequiredClientHeight();
+            Size = new Size(Math.Min(Width, area.Width), Math.Min(Math.Max(Height, wanted), area.Height));
+            Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
             ResizeContent();
             base.OnLoad(e);
         }
@@ -128,24 +155,159 @@ namespace NetworkRecovery
             ResizeContent();
         }
 
-        // Two columns on wide windows, stacked cards on narrow ones; below the minimum the form scrolls.
+        int MinimumContentWidth { get { return wideLayout ? S(860) : S(420); } }
+
+        // Two columns on wide windows, stacked cards on narrow ones. Heights come from the content itself:
+        // fixed rows keep their natural size and only the adapter list shrinks, down to its minimum, before
+        // anything scrolls.
         void ResizeContent()
         {
-            if (!layoutReady) return;
-            int available = ClientSize.Width + (VerticalScroll.Visible ? SystemInformation.VerticalScrollBarWidth : 0);
-            bool wide = available >= S(900);
-            Size minimum = wide ? new Size(S(860), S(1010)) : new Size(S(420), S(1460));
-            SuspendLayout();
-            content.SuspendLayout();
-            if (wide != wideLayout) ApplyBodyMode(wide);
-            content.Size = new Size(Math.Max(minimum.Width, ClientSize.Width), Math.Max(minimum.Height, ClientSize.Height));
+            if (!layoutReady || resizing || root == null) return;
+            resizing = true;
+            try
+            {
+                bool wide = ClientSize.Width >= S(900);
+                if (wide != wideLayout) ApplyBodyMode(wide);
+                PlaceFooter();
+                // Decide the scroll bars up front so the content width never leaves room for a needless horizontal bar.
+                int bar = SystemInformation.VerticalScrollBarWidth;
+                int width = Math.Max(MinimumContentWidth, scroller.Width);
+                int needed = LayoutContent(width);
+                bool vertical = needed > scroller.Height;
+                if (vertical) { width = Math.Max(MinimumContentWidth, scroller.Width - bar); needed = LayoutContent(width); }
+                bool horizontal = width > scroller.Width - (vertical ? bar : 0);
+                int height = Math.Max(needed, scroller.Height - (horizontal ? SystemInformation.HorizontalScrollBarHeight : 0));
+                content.Size = new Size(width, height);
+                root.Height = height;
+                content.PerformLayout(); root.PerformLayout();
+                if (footerPinned) FitFooter();
+            }
+            finally { resizing = false; }
+        }
+
+        // Lays the content out at a width and returns the height it needs without clipping anything.
+        int LayoutContent(int width)
+        {
             // Very wide screens keep a readable column instead of stretching the cards edge to edge.
-            int rootWidth = Math.Min(content.Width, S(1180));
-            root.SetBounds((content.Width - rootWidth) / 2, 0, rootWidth, content.Height);
-            content.ResumeLayout(true);
-            ResumeLayout(true);
+            int rootWidth = Math.Min(width, S(1180));
+            content.Size = new Size(width, Math.Max(content.Height, 1));
+            root.SetBounds((width - rootWidth) / 2, 0, rootWidth, content.Height);
             // Wrapped labels fix their height once they know their width; a second pass lets rows settle.
-            content.PerformLayout();
+            root.PerformLayout(); root.PerformLayout();
+            if (!wideLayout && !setupCollapsed)
+            {
+                body.RowStyles[1] = new RowStyle(SizeType.Absolute, CardMinimum(wifiCard, wifiCard.RowCount - 1, 0) + wifiCard.Margin.Vertical);
+                body.PerformLayout();
+            }
+            int[] rows = root.GetRowHeights();
+            int height = root.Padding.Vertical;
+            for (int i = 0; i < rows.Length; i++) if (i != BodyRow && i != SpacerRow) height += rows[i];
+            if (!setupCollapsed)
+            {
+                int adapter = CardMinimum(adapterCard, 2, adapters.MinimumSize.Height + adapters.Margin.Vertical) + adapterCard.Margin.Vertical;
+                int wifi = CardMinimum(wifiCard, wifiCard.RowCount - 1, 0) + wifiCard.Margin.Vertical;
+                height += wideLayout ? Math.Max(adapter, wifi) : adapter + wifi;
+            }
+            return height;
+        }
+
+        // Natural height of a card: every auto-sized row at its measured height plus a floor for the flexible row.
+        static int CardMinimum(TableLayoutPanel card, int flexibleRow, int flexibleMinimum)
+        {
+            int[] rows = card.GetRowHeights();
+            int height = card.Padding.Vertical + flexibleMinimum;
+            for (int i = 0; i < rows.Length; i++) if (i != flexibleRow) height += rows[i];
+            return height;
+        }
+
+        int RequiredClientHeight()
+        {
+            int needed = LayoutContent(content.Width);
+            return needed + (footerPinned ? footerHost.Height : 0);
+        }
+
+        // The footer stays visible below the scrolling area unless the window is too small for it,
+        // in which case it rejoins the page and scrolls with everything else.
+        void PlaceFooter()
+        {
+            // Measured at the narrowest width the footer can end up with (vertical scroll bar shown), so the
+            // reserved height is always enough and never has to change after the content has been sized.
+            int width = Math.Min(ClientSize.Width - SystemInformation.VerticalScrollBarWidth, S(1180)) - S(56);
+            int height = FooterHeight(Math.Max(1, width));
+            bool pin = ClientSize.Width - SystemInformation.VerticalScrollBarWidth >= MinimumContentWidth && width >= FooterRowWidth() && height + S(32) <= ClientSize.Height * 45 / 100;
+            if (pin != footerPinned || footerPanel.Parent == null)
+            {
+                footerPinned = pin;
+                if (footerPanel.Parent != null) footerPanel.Parent.Controls.Remove(footerPanel);
+                // Pinned, the footer takes the height measured here; inline, it sizes itself inside its table row.
+                if (pin) { footerPanel.AutoSize = false; footerPanel.Dock = DockStyle.None; footerHost.Controls.Add(footerPanel); }
+                else { footerPanel.AutoSize = true; footerPanel.Dock = DockStyle.Fill; root.Controls.Add(footerPanel, 0, FooterRow); }
+            }
+            if (pin) footerHost.Height = height + S(32);
+            footerHost.Visible = pin;
+        }
+
+        // Aligns the pinned footer with the card column above it.
+        void FitFooter()
+        {
+            int left = content.Left + root.Left + root.Padding.Left;
+            int width = Math.Max(1, root.Width - root.Padding.Horizontal);
+            footerPanel.SetBounds(left, S(14), width, footerHost.Height - S(32));
+            footerPanel.PerformLayout();
+        }
+
+        int FooterHeight(int width)
+        {
+            int row = 0;
+            foreach (Control control in footerPanel.Controls)
+                if (control != notice) row = Math.Max(row, Math.Max(control.PreferredSize.Height, control.MinimumSize.Height) + control.Margin.Vertical);
+            return notice.GetPreferredSize(new Size(Math.Max(1, width - notice.Margin.Horizontal), 0)).Height + notice.Margin.Vertical + row;
+        }
+
+        int FooterRowWidth()
+        {
+            int width = 0;
+            foreach (Control control in footerPanel.Controls)
+                if (control != notice) width += Math.Max(control.PreferredSize.Width, control.MinimumSize.Width) + control.Margin.Horizontal;
+            return width;
+        }
+
+        // Folding hides the adapter and Wi-Fi cards behind a one-line summary in the status banner.
+        void SetCollapsed(bool collapsed, bool userAction)
+        {
+            setupCollapsed = collapsed;
+            body.Visible = !collapsed;
+            root.RowStyles[BodyRow] = collapsed ? new RowStyle(SizeType.AutoSize) : new RowStyle(SizeType.Percent, 100F);
+            root.RowStyles[SpacerRow] = collapsed ? new RowStyle(SizeType.Percent, 100F) : new RowStyle(SizeType.AutoSize);
+            Theme.StyleButton(toggleSetup, collapsed ? "展開網路設定" : "收合網路設定", 3);
+            toggleSetup.Glyph = collapsed ? '' : '';
+            toggleSetup.Anchor = AnchorStyles.Right; toggleSetup.Margin = new Padding(S(12), 0, 0, 0);
+            UpdateSetupSummary();
+            ResizeContent();
+            if (!collapsed && userAction) GrowToFit();
+        }
+
+        // Expanding on a short window grows it (within the desktop) rather than forcing a scroll.
+        void GrowToFit()
+        {
+            if (WindowState != FormWindowState.Normal) return;
+            int missing = RequiredClientHeight() - ClientSize.Height;
+            if (missing <= 0) return;
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int height = Math.Min(area.Height, Height + missing);
+            int top = Math.Max(area.Top, Math.Min(Top, area.Bottom - height));
+            SetBounds(Left, top, Width, height);
+        }
+
+        void UpdateSetupSummary()
+        {
+            setupSummary.Visible = setupCollapsed;
+            AdapterInfo adapter = SelectedAdapter;
+            WifiNetwork wifi = SelectedNetwork;
+            string text = adapter == null ? "尚未選擇網卡" : "網卡：" + adapter.Name;
+            if (adapter != null && adapter.IsWireless)
+                text += reconnect.Checked ? (wifi == null ? " · 尚未選擇 Wi-Fi" : " · 重連 Wi-Fi：" + wifi.Ssid) : " · 不重連 Wi-Fi";
+            if (setupSummary.Text != text) setupSummary.Text = text;
         }
 
         void ApplyBodyMode(bool wide)
@@ -166,8 +328,9 @@ namespace NetworkRecovery
             {
                 body.ColumnCount = 1; body.RowCount = 2;
                 body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-                body.RowStyles.Add(new RowStyle(SizeType.Percent, 42F));
-                body.RowStyles.Add(new RowStyle(SizeType.Percent, 58F));
+                // The Wi-Fi card gets its measured height (set in LayoutContent); the adapter list takes the rest.
+                body.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+                body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 adapterCard.Margin = new Padding(0, 0, 0, S(6)); wifiCard.Margin = new Padding(0, S(6), 0, 0);
                 body.Controls.Add(adapterCard, 0, 0); body.Controls.Add(wifiCard, 0, 1);
             }
@@ -188,6 +351,10 @@ namespace NetworkRecovery
         {
             if (adapters.Columns.Count < 3) return;
             int total = adapters.ClientSize.Width;
+            // Always leave room for the list's vertical bar: when a shrunk list starts to overflow, columns that fill
+            // the full width would also trigger a horizontal bar. Row highlights span the full width regardless.
+            if (adapters.ClientSize.Width >= adapters.Width) total -= SystemInformation.VerticalScrollBarWidth;
+            total -= 1;
             if (total <= 0) return;
             int first = (int)(total * 0.5), second = (int)(total * 0.22);
             adapters.Columns[0].Width = first; adapters.Columns[1].Width = second;
@@ -225,19 +392,21 @@ namespace NetworkRecovery
         void BuildLayout()
         {
             root = new TableLayoutPanel {
-                ColumnCount = 1, RowCount = 5, Margin = Padding.Empty,
-                Padding = new Padding(S(28), S(22), S(28), S(20))
+                ColumnCount = 1, RowCount = 6, Margin = Padding.Empty,
+                Padding = new Padding(S(28), S(20), S(28), S(16))
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            // Rows: header, status, network cards (flexible), protection, footer (when not pinned), spacer (flexible when folded).
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             content.Controls.Add(root);
 
             // Header: app mark, product name and administrator badge.
-            TableLayoutPanel header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 0, 0, S(18)) };
+            TableLayoutPanel header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 0, 0, S(14)) };
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -245,7 +414,9 @@ namespace NetworkRecovery
             brand.Paint += delegate(object sender, PaintEventArgs e) { IconArt.Draw(e.Graphics, IconArt.App, new RectangleF(0, 0, brand.Width, brand.Height)); };
             TableLayoutPanel titles = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, Anchor = AnchorStyles.Left };
             titles.Controls.Add(Text1("Network Recovery", 16F, ink, true), 0, 0);
-            Label subtitle = Text1("連線守護 · 斷網時讓連線自行恢復", 9.5F, muted, false); subtitle.Margin = new Padding(0, S(2), 0, 0);
+            // The running version stays on screen so it is clear which build is in use without opening file properties.
+            Label subtitle = Text1("v" + ProductVersion + " · 斷網時讓連線自行恢復", 9.5F, muted, false); subtitle.Margin = new Padding(0, S(2), 0, 0);
+            subtitle.Name = "version";
             titles.Controls.Add(subtitle, 0, 1);
             Pill tag = new Pill { Text = "管理員模式", Fill = Theme.SurfaceAlt, Border = Theme.Line, ForeColor = muted, Font = Theme.Font(8.5F, false),
                 Padding = new Padding(S(12), S(5), S(12), S(5)), Anchor = AnchorStyles.Right, Margin = Padding.Empty };
@@ -254,9 +425,9 @@ namespace NetworkRecovery
 
             // Status banner: always visible at the top so the monitoring state is the first thing read.
             // The indicator is painted in the card's left padding, so the text column keeps the full width to wrap in.
-            Card banner = new Card(new Padding(S(70), S(14), S(20), S(14)), Color.Empty) { AutoSize = true, Margin = new Padding(0, 0, 0, S(12)) };
-            banner.RowCount = 2;
-            banner.RowStyles.Add(new RowStyle(SizeType.AutoSize)); banner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Card banner = new Card(new Padding(S(70), S(12), S(16), S(12)), Color.Empty) { AutoSize = true, Margin = new Padding(0, 0, 0, S(12)) };
+            banner.RowCount = 1;
+            banner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             statusTone = Theme.Neutral;
             statusDot = banner;
             banner.Paint += delegate(object sender, PaintEventArgs e) {
@@ -266,10 +437,21 @@ namespace NetworkRecovery
                 float c = d * 0.36F;
                 using (SolidBrush core = new SolidBrush(statusTone)) g.FillEllipse(core, x + (d - c) / 2, y + (d - c) / 2, c, c);
             };
+            // Text on the left; the fold button for the network cards on the right. The summary line only shows while folded.
+            TableLayoutPanel bannerGrid = new SideGrid { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 3, Margin = Padding.Empty };
+            bannerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F)); bannerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            for (int i = 0; i < 3; i++) bannerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Label caption = Text1("監控狀態", 8.5F, muted, false); caption.Margin = new Padding(0, 0, 0, S(2));
-            banner.Controls.Add(caption, 0, 0);
+            bannerGrid.Controls.Add(caption, 0, 0);
             status.Font = Theme.Font(11F, FontStyle.Bold); status.ForeColor = ink; status.Dock = DockStyle.Fill; status.Margin = Padding.Empty;
-            banner.Controls.Add(status, 0, 1);
+            bannerGrid.Controls.Add(status, 0, 1);
+            setupSummary.ForeColor = muted; setupSummary.Font = Theme.Font(9F, false); setupSummary.Dock = DockStyle.Fill;
+            setupSummary.Margin = new Padding(0, S(4), 0, 0); setupSummary.Visible = false;
+            bannerGrid.Controls.Add(setupSummary, 0, 2);
+            Theme.StyleButton(toggleSetup, "收合網路設定", 3); toggleSetup.Glyph = '';
+            toggleSetup.Anchor = AnchorStyles.Right; toggleSetup.Margin = new Padding(S(12), 0, 0, 0);
+            bannerGrid.Controls.Add(toggleSetup, 1, 0); bannerGrid.SetRowSpan(toggleSetup, 3);
+            banner.Controls.Add(bannerGrid, 0, 0);
             banner.AddSpacerRow();
             root.Controls.Add(banner, 0, 1);
 
@@ -497,8 +679,10 @@ namespace NetworkRecovery
                     item.Tag = adapter; item.ToolTipText = adapter.Description; adapters.Items.Add(item);
                     if (String.Equals(adapter.Id, selected, StringComparison.OrdinalIgnoreCase)) item.Selected = true;
                 }
+                // A saved adapter that is no longer listed needs attention, so unfold the cards.
+                if (adapters.SelectedItems.Count == 0 && setupCollapsed) SetCollapsed(false, true);
                 if (adapters.SelectedItems.Count == 0 && adapters.Items.Count > 0) adapters.Items[0].Selected = true;
-                populating = false; AdapterChanged();
+                populating = false; FitAdapterColumns(); AdapterChanged();
                 if (items.Count == 0) ShowNotice("找不到網卡。請確認裝置管理員中有可用的網路介面。", true);
             }
             catch (Exception ex) { populating = false; ShowNotice(ex.Message, true); }
@@ -574,6 +758,8 @@ namespace NetworkRecovery
             countryGuard.Enabled = !busy;
             pickProcesses.Enabled = !busy;
             start.Enabled = !busy && adapter != null;
+            UpdateSetupSummary();
+            ResizeContent();
         }
 
         async Task EnableMonitoring()
@@ -582,9 +768,9 @@ namespace NetworkRecovery
             if (adapter == null || busy || preview) return;
             WifiNetwork wifi = SelectedNetwork;
             bool useWifi = adapter.IsWireless && reconnect.Checked;
-            if (useWifi && wifi == null) { ShowNotice("請先選擇要自動重連的 Wi-Fi。", true); return; }
-            if (useWifi && !wifi.HasSavedProfile && !wifi.IsOpen && !wifi.IsSupportedPersonal) { ShowNotice("請先使用 Windows 完成這個 Wi-Fi 的驗證，再重新整理清單。", true); return; }
-            if (useWifi && (!wifi.HasSavedProfile || replacePassword.Checked) && !wifi.IsOpen && String.IsNullOrEmpty(password.Text)) { ShowNotice("請輸入 Wi-Fi 密碼。", true); password.Focus(); return; }
+            if (useWifi && wifi == null) { SetCollapsed(false, true); ShowNotice("請先選擇要自動重連的 Wi-Fi。", true); return; }
+            if (useWifi && !wifi.HasSavedProfile && !wifi.IsOpen && !wifi.IsSupportedPersonal) { SetCollapsed(false, true); ShowNotice("請先使用 Windows 完成這個 Wi-Fi 的驗證，再重新整理清單。", true); return; }
+            if (useWifi && (!wifi.HasSavedProfile || replacePassword.Checked) && !wifi.IsOpen && String.IsNullOrEmpty(password.Text)) { SetCollapsed(false, true); ShowNotice("請輸入 Wi-Fi 密碼。", true); password.Focus(); return; }
             if (countryGuard.Checked && guardNames.Length == 0) { ShowNotice("已啟用地區程序保護，請先按「選擇程序」選擇至少一個要結束的程序。", true); return; }
             string enteredPassword = password.Visible ? password.Text : "";
             busy = true; networkRequest++; adapters.Enabled = false; refreshAdapters.Enabled = false; stop.Enabled = false; UpdateWifiControls(); start.Text = "正在啟用…";
@@ -606,10 +792,11 @@ namespace NetworkRecovery
                     }
                 });
                 saved = config; password.Clear();
+                SetCollapsed(true, true);
                 ShowNotice("已啟用。關閉這個視窗後，監控仍會在背景和每次開機後執行。", false);
                 RefreshStatus();
             }
-            catch (Exception ex) { ShowNotice(ex.Message, true); }
+            catch (Exception ex) { if (useWifi) SetCollapsed(false, true); ShowNotice(ex.Message, true); }
             finally { enteredPassword = null; busy = false; adapters.Enabled = true; refreshAdapters.Enabled = true; stop.Enabled = true; start.Text = "儲存並啟用"; UpdateWifiControls(); RefreshStatus(); }
         }
 
@@ -632,7 +819,9 @@ namespace NetworkRecovery
         // Status text plus a colored indicator: green while monitoring, gray when off, amber otherwise.
         void SetStatus(string text)
         {
+            bool changed = status.Text != text;
             status.Text = text;
+            if (changed) ResizeContent();
             Icon icon = AppIcons.ForStatus(text);
             statusTone = text.StartsWith("無法", StringComparison.Ordinal) ? Theme.Danger :
                 icon == AppIcons.Enabled ? Theme.Success : icon == AppIcons.Disabled || text.StartsWith("尚未", StringComparison.Ordinal) ? Theme.Neutral : Theme.Warning;
@@ -659,7 +848,7 @@ namespace NetworkRecovery
             ShowNotice("已更新要結束的程序；按「儲存並啟用」後生效。", false);
         }
 
-        void ShowNotice(string message, bool error) { notice.Text = message; notice.ForeColor = error ? Theme.Danger : muted; }
+        void ShowNotice(string message, bool error) { notice.Text = message; notice.ForeColor = error ? Theme.Danger : muted; ResizeContent(); }
 
         void PopulatePreview()
         {
@@ -669,12 +858,37 @@ namespace NetworkRecovery
             {
                 ListViewItem item = new ListViewItem(a.Name); item.SubItems.Add(a.IsWireless ? "Wi-Fi" : "其他網卡"); item.SubItems.Add(a.State); item.Tag = a; adapters.Items.Add(item);
             }
-            adapters.Items[0].Selected = true; populating = false;
+            adapters.Items[0].Selected = true; populating = false; FitAdapterColumns();
             loading = true;
             networks.Items.Add(new WifiNetwork { Ssid = "Office Wi-Fi", ProfileName = "Office Wi-Fi", Security = "WPA2-Personal", HasSavedProfile = true, IsConnected = true, IsSupportedPersonal = true, Signal = 92 });
             networks.SelectedIndex = 0; loading = false;
             adapterInfo.Text = demo.Description; NetworkChanged();
             SetStatus("尚未啟用 · 完成設定後即可開始保護");
         }
+    }
+    // Two-column grid: stacked rows on the left, one control spanning them on the right. TableLayoutPanel measures
+    // wrapped labels at a narrow width when asked for its preferred size, so measure at the width actually offered.
+    internal sealed class SideGrid : TableLayoutPanel
+    {
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            int width = proposedSize.Width;
+            if (width <= 1 || width >= 100000) return base.GetPreferredSize(proposedSize);
+            int side = 0, sideHeight = 0, stack = Padding.Vertical;
+            foreach (Control control in Controls)
+                if (GetColumn(control) == 1 && Counts(control))
+                {
+                    Size size = control.GetPreferredSize(Size.Empty);
+                    side = Math.Max(side, Math.Max(size.Width, control.MinimumSize.Width) + control.Margin.Horizontal);
+                    sideHeight = Math.Max(sideHeight, Math.Max(size.Height, control.MinimumSize.Height) + control.Margin.Vertical);
+                }
+            int inner = Math.Max(1, width - Padding.Horizontal - side);
+            foreach (Control control in Controls)
+                if (GetColumn(control) == 0 && Counts(control))
+                    stack += control.GetPreferredSize(new Size(Math.Max(1, inner - control.Margin.Horizontal), 0)).Height + control.Margin.Vertical;
+            return new Size(width, Math.Max(stack, sideHeight + Padding.Vertical));
+        }
+        // Before the window is shown every child reports hidden; count them then, which can only overestimate.
+        bool Counts(Control control) { return control.Visible || !Visible; }
     }
 }

@@ -22,7 +22,7 @@ class UiLayoutChecks
             foreach (Control sibling in button.Parent.Controls)
                 if (sibling != button && sibling.Visible)
                     Check(!button.Bounds.IntersectsWith(sibling.Bounds), "Footer control covers a button.");
-            form.PerformLayout(); Application.DoEvents(); form.ScrollControlIntoView(button); Application.DoEvents();
+            form.PerformLayout(); Application.DoEvents(); ((ScrollableControl)Field(form, "scroller")).ScrollControlIntoView(button); Application.DoEvents();
             Rectangle visible = button.RectangleToScreen(button.ClientRectangle);
             for (Control parent = button.Parent; parent != null; parent = parent.Parent)
                 Check(parent.RectangleToScreen(parent.ClientRectangle).Contains(visible), "Button is clipped by ancestor. scale=" + Theme.Scale + " button=" + button.Text + " ancestor=" + parent.GetType().Name + " " + parent.RectangleToScreen(parent.ClientRectangle) + " vs " + visible + " form=" + form.ClientSize);
@@ -49,9 +49,50 @@ class UiLayoutChecks
     }
     static void CheckFlow(MainForm form, Control root)
     {
-        // Content tops must follow header, status, body, flow and footer in order.
-        Control content = form.Controls[0];
-        CheckAll(content);
+        // The scrolling content and the pinned footer are checked separately: content may extend past the viewport.
+        CheckAll(Field(form, "content"));
+        Control footerHost = Field(form, "footerHost");
+        if (footerHost.Visible) CheckAll(footerHost);
+    }
+    // True when the control is fully inside the window's visible area with the page scrolled to the top.
+    static bool VisibleWithoutScroll(MainForm form, Control control)
+    {
+        Rectangle box = control.RectangleToScreen(control.ClientRectangle);
+        if (!control.Visible || box.Width <= 0) return false;
+        Control footerHost = Field(form, "footerHost");
+        for (Control parent = control.Parent; parent != null; parent = parent.Parent)
+            if (parent == footerHost) return footerHost.RectangleToScreen(footerHost.ClientRectangle).Contains(box);
+        Control scroller = Field(form, "scroller");
+        return scroller.RectangleToScreen(scroller.ClientRectangle).Contains(box);
+    }
+    static void SetCollapsed(MainForm form, bool collapsed)
+    {
+        typeof(MainForm).GetMethod("SetCollapsed", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(form, new object[] { collapsed, false });
+        Application.DoEvents(); Application.DoEvents();
+    }
+    // Version label, folding and the no-scroll promise for the guard and the save button.
+    static void CheckFoldAndVersion(MainForm form)
+    {
+        string version = ((AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(typeof(MainForm).Assembly, typeof(AssemblyInformationalVersionAttribute))).InformationalVersion;
+        Check(form.Text.Contains("v" + version), "Window title shows the product version.");
+        Control[] labels = form.Controls.Find("version", true);
+        Check(labels.Length == 1 && labels[0].Text.StartsWith("v" + version + " ", StringComparison.Ordinal) && labels[0].Visible, "Header shows the product version.");
+        Control adapterCard = Field(form, "adapterCard"), summary = Field(form, "setupSummary"), toggle = Field(form, "toggleSetup");
+        Control[] important = { Field(form, "start"), Field(form, "stop"), Field(form, "countryGuard"), Field(form, "pickProcesses"), toggle };
+        ResetScroll(form);
+        form.WindowState = FormWindowState.Normal;
+        form.ClientSize = new Size(Theme.S(1000), Theme.S(720)); Application.DoEvents(); Application.DoEvents();
+        Check((bool)typeof(MainForm).GetField("footerPinned", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(form), "Footer is pinned on a normal-sized window.");
+        SetCollapsed(form, true); ResetScroll(form); Application.DoEvents();
+        Check(!adapterCard.Visible && summary.Visible && summary.Text.Contains("Wi-Fi") && toggle.Text == "展開網路設定", "Folding hides the cards and shows the summary.");
+        foreach (Control control in important) Check(VisibleWithoutScroll(form, control), "Folded: '" + control.Text + "' needs scrolling at " + form.ClientSize + " scale=" + Theme.Scale);
+        CheckFlow(form, null); CheckFooter(form);
+        SetCollapsed(form, false); ResetScroll(form);
+        form.ClientSize = new Size(Theme.S(1000), Theme.S(960)); Application.DoEvents(); Application.DoEvents(); ResetScroll(form); Application.DoEvents();
+        Check(adapterCard.Visible && !summary.Visible && toggle.Text == "收合網路設定", "Unfolding restores the cards.");
+        foreach (Control control in important) Check(VisibleWithoutScroll(form, control), "Unfolded: '" + control.Text + "' needs scrolling at " + form.ClientSize + " scale=" + Theme.Scale);
+        Check(!((ScrollableControl)Field(form, "scroller")).VerticalScroll.Visible, "Unfolded page scrolls although it fits.");
+        CheckFlow(form, null); CheckFooter(form);
     }
     [STAThread] static void Main()
     {
@@ -72,6 +113,7 @@ class UiLayoutChecks
         using (MainForm form = new MainForm(true))
         {
             form.Show(); Application.DoEvents(); CheckFooter(form);
+            CheckFoldAndVersion(form);
             Check(!((CheckBox)Field(form, "countryGuard")).Checked, "Country guard defaults off in demo mode.");
             ((CheckBox)Field(form, "countryGuard")).Checked = true;
             if (Theme.Scale == 1.0F)
@@ -93,6 +135,7 @@ class UiLayoutChecks
             {
                 form.ClientSize = new Size(s[0], s[1]); Application.DoEvents(); Application.DoEvents();
                 CheckFooter(form); CheckFlow(form, null);
+                SetCollapsed(form, true); CheckFooter(form); CheckFlow(form, null); SetCollapsed(form, false);
             }
             form.Close();
         }
