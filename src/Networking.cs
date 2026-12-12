@@ -7,6 +7,7 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 
 namespace NetworkRecovery
@@ -24,6 +25,9 @@ namespace NetworkRecovery
         public bool HasSavedProfile, IsConnected, IsConnectable, IsOpen, IsSupportedPersonal, IsVisible;
         public int Signal;
         public uint Auth, Cipher;
+        public bool NeedsPassword(bool replace)
+        { return (!HasSavedProfile || replace) && !IsOpen && IsSupportedPersonal; }
+
         public override string ToString()
         {
             return Ssid + " — " + Security + " · " + Signal + "%" + (IsConnected ? " · 已連接" : HasSavedProfile ? " · 已儲存" : "");
@@ -137,78 +141,60 @@ namespace NetworkRecovery
             }
         }
 
-        public static string ConfigureWifi(Guid id, WifiNetwork network, string password)
+        internal static void ConfigureWifi(Guid id, WifiNetwork network, string password, Action<string> activate)
         {
-            if (network == null) throw new ArgumentNullException("network");
-            using (WlanClient client = new WlanClient())
+            WifiSetup.Apply(new WindowsProfiles(id), network, password, activate);
+        }
+
+        private sealed class WindowsProfiles : IWifiProfiles
+        {
+            private Guid adapter;
+            internal WindowsProfiles(Guid id) { adapter = id; }
+
+            public string Read(string name, out uint flags)
             {
-                if (network.HasSavedProfile && !string.IsNullOrEmpty(network.ProfileName))
+                using (WlanClient client = new WlanClient())
                 {
                     IntPtr ptr = IntPtr.Zero;
-                    uint flags = 0, access;
+                    uint access;
+                    flags = 0; // Never request plaintext key material.
                     try
                     {
-                        Check(WlanGetProfile(client.Handle, ref id, network.ProfileName, IntPtr.Zero, out ptr, ref flags, out access), "讀取已存 Wi-Fi 設定");
-                        // Never export plaintext keys or silently replace per-user/enterprise profiles.
-                        if ((flags & 2) != 0) throw new InvalidOperationException("此 Wi-Fi 設定只供目前使用者使用，開機背景服務無法使用。請在 Windows 將它設為所有使用者可用，或以管理員重新建立 Wi-Fi 連線，再重試。");
-                        if (!string.IsNullOrEmpty(password))
-                        {
-                            if ((flags & 1) != 0) throw new InvalidOperationException("此 Wi-Fi 由公司原則管理，無法在此修改密碼。");
-                            if (!network.IsSupportedPersonal) throw new InvalidOperationException("只有 WPA2／WPA3 個人網絡能在此更新密碼；企業 Wi-Fi 請在 Windows 修改。");
-                            string replacement = BuildNewProfileXml(network, password, network.ProfileName);
-                            uint replacementReason;
-                            CheckProfile(WlanSetProfile(client.Handle, ref id, 0, replacement, null, true, IntPtr.Zero, out replacementReason), replacementReason);
-                            return network.ProfileName;
-                        }
-                        XmlDocument doc = new XmlDocument { XmlResolver = null };
-                        doc.LoadXml(Marshal.PtrToStringUni(ptr));
-                        XmlNamespaceManager ns = new XmlNamespaceManager(doc.NameTable);
-                        ns.AddNamespace("w", "http://www.microsoft.com/networking/WLAN/profile/v1");
-                        XmlNode mode = doc.SelectSingleNode("/w:WLANProfile/w:connectionMode", ns);
-                        if (mode == null) throw new InvalidOperationException("已存 Wi-Fi 設定缺少 connectionMode，請先在 Windows 啟用自動連線。");
-                        if (mode.InnerText != "auto")
-                        {
-                            if ((flags & 1) != 0) throw new InvalidOperationException("此 Wi-Fi 由公司原則管理，請由管理員啟用自動連線。");
-                            mode.InnerText = "auto";
-                            uint reason;
-                            CheckProfile(WlanSetProfile(client.Handle, ref id, 0, doc.OuterXml, null, true, IntPtr.Zero, out reason), reason);
-                        }
-                        return network.ProfileName;
+                        Check(WlanGetProfile(client.Handle, ref adapter, name, IntPtr.Zero, out ptr, ref flags, out access), "讀取已存 Wi-Fi 設定");
+                        return Marshal.PtrToStringUni(ptr);
                     }
                     finally { if (ptr != IntPtr.Zero) WlanFreeMemory(ptr); }
                 }
-                string profileName = "NetworkRecovery-" + network.SsidHex;
-                string xml = BuildNewProfileXml(network, password, profileName);
-                uint profileReason;
-                // Flags=0 creates an all-user profile usable by the SYSTEM startup monitor.
-                // No overwrite: a same-name profile owned by someone else is preserved.
-                CheckProfile(WlanSetProfile(client.Handle, ref id, 0, xml, null, false, IntPtr.Zero, out profileReason), profileReason);
-                return profileName;
+            }
+
+            public void Write(string xml, bool overwrite)
+            {
+                using (WlanClient client = new WlanClient())
+                {
+                    uint reason;
+                    CheckProfile(WlanSetProfile(client.Handle, ref adapter, 0, xml, null, overwrite, IntPtr.Zero, out reason), reason);
+                }
+            }
+
+            public void Remove(string name)
+            {
+                using (WlanClient client = new WlanClient())
+                    Check(WlanDeleteProfile(client.Handle, ref adapter, name, IntPtr.Zero), "移除本次新建的 Wi-Fi 設定");
             }
         }
 
-        // Flags=0 never requests plaintext key material. Only the SSID is retained.
         public static string GetProfileSsid(Guid id, string profileName)
         {
-            using (WlanClient client = new WlanClient())
-            {
-                IntPtr ptr = IntPtr.Zero;
-                uint flags = 0, access;
-                try
-                {
-                    Check(WlanGetProfile(client.Handle, ref id, profileName, IntPtr.Zero, out ptr, ref flags, out access), "讀取 Wi-Fi 識別");
-                    XmlDocument doc = new XmlDocument { XmlResolver = null };
-                    doc.LoadXml(Marshal.PtrToStringUni(ptr));
-                    XmlNamespaceManager ns = new XmlNamespaceManager(doc.NameTable);
-                    ns.AddNamespace("w", "http://www.microsoft.com/networking/WLAN/profile/v1");
-                    XmlNode hex = doc.SelectSingleNode("/w:WLANProfile/w:SSIDConfig/w:SSID/w:hex", ns);
-                    if (hex != null) { ValidateSsidHex(hex.InnerText); return hex.InnerText.ToUpperInvariant(); }
-                    XmlNode name = doc.SelectSingleNode("/w:WLANProfile/w:SSIDConfig/w:SSID/w:name", ns);
-                    if (name == null) throw new InvalidOperationException("Wi-Fi 設定缺少 SSID。");
-                    return BitConverter.ToString(Encoding.UTF8.GetBytes(name.InnerText)).Replace("-", "");
-                }
-                finally { if (ptr != IntPtr.Zero) WlanFreeMemory(ptr); }
-            }
+            uint flags;
+            XmlDocument doc = new XmlDocument { XmlResolver = null };
+            doc.LoadXml(new WindowsProfiles(id).Read(profileName, out flags));
+            XmlNamespaceManager ns = new XmlNamespaceManager(doc.NameTable);
+            ns.AddNamespace("w", "http://www.microsoft.com/networking/WLAN/profile/v1");
+            XmlNode hex = doc.SelectSingleNode("/w:WLANProfile/w:SSIDConfig/w:SSID/w:hex", ns);
+            if (hex != null) { ValidateSsidHex(hex.InnerText); return hex.InnerText.ToUpperInvariant(); }
+            XmlNode name = doc.SelectSingleNode("/w:WLANProfile/w:SSIDConfig/w:SSID/w:name", ns);
+            if (name == null) throw new InvalidOperationException("Wi-Fi 設定缺少 SSID。");
+            return BitConverter.ToString(Encoding.UTF8.GetBytes(name.InnerText)).Replace("-", "");
         }
 
         // Pure construction: validation and escaping can be tested without changing Windows.
@@ -259,6 +245,50 @@ namespace NetworkRecovery
                 ConnectionParameters parameters = new ConnectionParameters { Mode = 0, Profile = profileName, BssType = 1 };
                 Check(WlanConnect(client.Handle, ref id, ref parameters, IntPtr.Zero), "連接 Wi-Fi");
             }
+        }
+
+        // An adapter can still report the old connection immediately after a key change.
+        // Require a new completion for this adapter/profile before accepting that status.
+        internal static bool ConnectAndWait(Guid id, string profileName, bool replacingKey, int timeoutMs)
+        {
+            if (!replacingKey)
+            {
+                Connect(id, profileName);
+                return WaitForConnection(id, profileName, timeoutMs);
+            }
+            Stopwatch timer = Stopwatch.StartNew();
+            var completion = new TaskCompletionSource<bool>();
+            WlanNotificationCallback callback = delegate(ref WlanNotification notification, IntPtr context)
+            {
+                try
+                {
+                    bool? result = ConnectionOutcome(notification, id, profileName);
+                    if (result.HasValue) completion.TrySetResult(result.Value);
+                }
+                catch { completion.TrySetResult(false); }
+            };
+            try
+            {
+                using (WlanClient client = new WlanClient())
+                {
+                    Check(WlanRegisterNotification(client.Handle, AcmSource, false, callback, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero), "監聽 Wi-Fi 連線結果");
+                    Connect(id, profileName);
+                    if (!completion.Task.Wait(timeoutMs) || !completion.Task.Result) return false;
+                }
+            }
+            finally { GC.KeepAlive(callback); }
+            return WaitForConnection(id, profileName, (int)Math.Max(0, timeoutMs - timer.ElapsedMilliseconds));
+        }
+
+        private const uint AcmSource = 8, ConnectionComplete = 10;
+        internal static bool? ConnectionOutcome(WlanNotification notification, Guid adapter, string profile)
+        {
+            if (notification.Source != AcmSource || notification.Code != ConnectionComplete ||
+                notification.Adapter != adapter || notification.Data == IntPtr.Zero ||
+                notification.Size < Marshal.SizeOf(typeof(ConnectionResult))) return null;
+            ConnectionResult result = (ConnectionResult)Marshal.PtrToStructure(notification.Data, typeof(ConnectionResult));
+            if (!String.Equals(result.Profile, profile, StringComparison.Ordinal)) return null;
+            return result.Reason == 0;
         }
 
         public static bool WaitForConnection(Guid id, string profileName, int timeoutMs)
@@ -387,6 +417,25 @@ namespace NetworkRecovery
         private struct ConnectionParameters { public uint Mode; [MarshalAs(UnmanagedType.LPWStr)] public string Profile; public IntPtr Ssid, DesiredBssidList; public uint BssType, Flags; }
         [StructLayout(LayoutKind.Sequential)]
         private struct PhyRadioState { public uint Index, SoftwareState, HardwareState; }
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct WlanNotification
+        {
+            public uint Source, Code;
+            public Guid Adapter;
+            public uint Size;
+            public IntPtr Data;
+        }
+        // Fixed prefix of WLAN_CONNECTION_NOTIFICATION_DATA through wlanReasonCode.
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct ConnectionResult
+        {
+            public uint Mode;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Profile;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 36)] public byte[] Ssid;
+            public uint BssType, SecurityEnabled, Reason;
+        }
+        private delegate void WlanNotificationCallback(ref WlanNotification notification, IntPtr context);
+        [DllImport("wlanapi.dll")] private static extern uint WlanRegisterNotification(IntPtr handle, uint source, [MarshalAs(UnmanagedType.Bool)] bool ignoreDuplicates, WlanNotificationCallback callback, IntPtr context, IntPtr reserved, IntPtr previousSource);
         [DllImport("wlanapi.dll")] private static extern uint WlanOpenHandle(uint version, IntPtr reserved, out uint negotiated, out IntPtr handle);
         [DllImport("wlanapi.dll")] private static extern uint WlanCloseHandle(IntPtr handle, IntPtr reserved);
         [DllImport("wlanapi.dll")] private static extern void WlanFreeMemory(IntPtr memory);
@@ -395,6 +444,7 @@ namespace NetworkRecovery
         [DllImport("wlanapi.dll")] private static extern uint WlanGetAvailableNetworkList(IntPtr handle, ref Guid id, uint flags, IntPtr reserved, out IntPtr list);
         [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)] private static extern uint WlanGetProfile(IntPtr handle, ref Guid id, string name, IntPtr reserved, out IntPtr xml, ref uint flags, out uint access);
         [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)] private static extern uint WlanSetProfile(IntPtr handle, ref Guid id, uint flags, string xml, string security, [MarshalAs(UnmanagedType.Bool)] bool overwrite, IntPtr reserved, out uint reason);
+        [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)] private static extern uint WlanDeleteProfile(IntPtr handle, ref Guid id, string name, IntPtr reserved);
         [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)] private static extern uint WlanConnect(IntPtr handle, ref Guid id, ref ConnectionParameters parameters, IntPtr reserved);
         [DllImport("wlanapi.dll")] private static extern uint WlanQueryInterface(IntPtr handle, ref Guid id, uint opcode, IntPtr reserved, out uint size, out IntPtr data, out uint type);
         [DllImport("wlanapi.dll")] private static extern uint WlanSetInterface(IntPtr handle, ref Guid id, uint opcode, uint size, ref PhyRadioState data, IntPtr reserved);

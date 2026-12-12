@@ -71,16 +71,20 @@ namespace NetworkRecovery
             button.Font = Theme.Font(10F, true);
             button.MinimumSize = new Size(0, Theme.S(64)); button.Margin = new Padding(0, 0, 0, Theme.S(8));
             button.Padding = new Padding(Theme.S(14), Theme.S(4), Theme.S(18), Theme.S(4));
-            button.Click += async delegate { if (!demo && !busy) await action(); };
+            button.Click += async delegate { if (!demo && !busy) { RecoveryEngine.WriteLog("監控工具 " + text); await action(); } };
             actions.Controls.Add(button);
         }
         private bool Confirm(string message)
-        { return MessageBox.Show(this, message, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes; }
+        {
+            bool confirmed = MessageBox.Show(this, message, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+            RecoveryEngine.WriteLog("監控工具 確認=" + confirmed);
+            return confirmed;
+        }
         private async Task<bool> Execute(Action action)
         {
             busy = true; actions.Enabled = false; status.Text = "處理中，請稍候…";
-            try { await Task.Run(action); status.Text = "操作完成。"; return true; }
-            catch (Exception ex) { status.Text = "操作未完成。"; MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error); return false; }
+            try { await Task.Run(action); RecoveryEngine.WriteLog("監控工具 操作完成"); status.Text = "操作完成。"; return true; }
+            catch (Exception ex) { RecoveryEngine.WriteLog("監控工具 操作失敗 " + ex.GetBaseException().GetType().Name); status.Text = "操作未完成。"; MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error); return false; }
             finally { busy = false; actions.Enabled = true; }
         }
         private async Task Backup()
@@ -129,6 +133,7 @@ namespace NetworkRecovery
             status.Text = operation + "；請自行重新啟動電腦。";
             MessageBox.Show(this, operation + "，需要重新啟動電腦才能生效。請先儲存工作，再自行重新啟動。\n\n按「確定」只會關閉此提醒。",
                 "需要重新啟動", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RecoveryEngine.WriteLog("監控工具 關閉重啟提醒");
         }
     }
 }

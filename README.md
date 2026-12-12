@@ -2,7 +2,7 @@
 
 Windows 自動斷網修復工具。第一次執行時選擇網卡與 Wi-Fi，之後在背景偵測實際上網狀態，必要時修復網卡或重新啟動電腦。
 
-**下載：[v0.2.4 最新版本](https://github.com/kay786-003/network-recovery/releases/tag/v0.2.4)**。可直接下載 EXE，或下載 Windows 壓縮包。支援 Windows 10/11；需要 .NET Framework 4.8 Runtime 及管理員權限。尚未安裝時，請先從 [Microsoft 官方頁面下載 .NET Framework 4.8 Runtime](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net48)。
+**下載：[v0.2.4](https://github.com/kay786-003/network-recovery/releases/tag/v0.2.4) · [v0.2.5 預發行](https://github.com/kay786-003/network-recovery/releases/tag/v0.2.5)**。可直接下載 EXE，或下載 Windows 壓縮包。支援 Windows 10/11；需要 .NET Framework 4.8 Runtime 及管理員權限。尚未安裝時，請先從 [Microsoft 官方頁面下載 .NET Framework 4.8 Runtime](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net48)。
 
 ![首次設定示範畫面](docs/preview.png)
 
@@ -12,6 +12,7 @@ Windows 自動斷網修復工具。第一次執行時選擇網卡與 Wi-Fi，之
 - Wi-Fi 網卡可選擇一個可用或已儲存的 Wi-Fi，並啟用 Windows 自動連線。
 - 已儲存的 Wi-Fi 重用 Windows 設定；新 Wi-Fi 會要求密碼。
 - 密碼輸入錯誤時，可重新掃描並勾選「更新已儲存的密碼」後再試；啟用前會確認所選 Wi-Fi 已連線。
+- 未發行開發版會保留收合前的密碼編輯。更新已存密碼時，需收到所選網卡和 Wi-Fi 設定的成功連線通知。若連線或安裝失敗，程式會嘗試還原先前設定或移除本次新建的設定。若還原失敗，請在 Windows 檢查 Wi-Fi。
 - 密碼只透過 Windows WLAN API 傳給 Windows，不寫入應用設定、紀錄、命令列或專案。
 - 單一 EXE，開啟時要求管理員權限。啟用後，即使關閉視窗、登出或重新開機，也由 Windows 排程在背景執行。
 - 可在應用內停止監控；系統匣圖示的右鍵選單可勾選暫停 1／2／4／24 小時，再點已勾選的同一項即可取消暫停。
@@ -38,7 +39,7 @@ Windows 自動斷網修復工具。第一次執行時選擇網卡與 Wi-Fi，之
 
 視窗採 Windows 11 風格的圓角卡片設計，配色跟隨 Windows「預設應用程式模式」（淺色／深色），深色時標題列與捲軸也一併變暗；系統匣右鍵選單使用相同配色。版面為自適應：寬度足夠時網卡與 Wi-Fi 並排，較窄時自動上下堆疊，間距與文字依 Windows 縮放比例調整；只有小於最小尺寸時才需要使用捲軸存取下方按鈕。首次使用顯示「尚未安裝」是正常狀態，按「儲存並啟用」後才建立監控排程。
 
-啟用時會依所選 Wi-Fi 送出連線要求；若切換網路，遠端連線可能短暫中斷。自動重新啟動會強制關閉程式，未儲存的工作可能遺失。
+已有設定且只修改地區程序保護時，儲存會沿用既有網路設定並套用監控。首次設定或修改網路時，會依所選 Wi-Fi 送出連線要求；若切換網路，遠端連線可能短暫中斷。自動重新啟動會強制關閉程式，未儲存的工作可能遺失。
 
 ## 第一階段的固定流程
 
@@ -82,12 +83,14 @@ v0.2.1 包含下列已實作的決策（v0.1.1 及更舊附件不具備）：
 | 已安裝程式 | `%ProgramFiles%\NetworkRecovery\NetworkRecovery.exe` |
 | 設定 | `%ProgramData%\NetworkRecovery\config.xml` |
 | 重啟額度（跨重啟保留） | `%ProgramData%\NetworkRecovery\restart-history.xml` |
-| 紀錄（UTC 時間） | `%ProgramData%\NetworkRecovery\events.log` |
+| 紀錄（UTC 時間） | `%ProgramData%\NetworkRecovery\logs\events-YYYY-MM-DD.log` |
 | 暫停／狀態 | `%ProgramData%\NetworkRecovery\control.xml`、`status.xml` |
 | 手動修復備份（僅管理員／SYSTEM 可讀寫） | `%ProgramData%\NetworkRecovery\repair-backup` |
 | Windows 工作排程名稱 | `NetworkRecovery Monitor`、`NetworkRecovery Tray` |
 
 若出現「無法保護安裝路徑」，表示設定安裝資料夾權限失敗；v0.2.1 已修正既有目錄控制代碼造成的共用衝突，錯誤訊息也會顯示 Windows 錯誤碼與說明。請以最新預發行版本重試；若仍失敗，提供錯誤碼即可，不必公開設定或私人日誌。
+
+新版日誌依 UTC 日期每日一檔，只供管理員及 SYSTEM 存取，可自行刪除舊檔。主視窗、選擇程序、監控工具與系統匣的操作會記入日誌，包含選擇的 Wi-Fi 和程序名稱。密碼欄只記錄已編輯。舊版的 `events.log` 與 `events.log.1` 保留在原位置。
 
 應用檔案與設定僅供管理員及 SYSTEM 修改。設定檔只有網卡識別碼、Wi-Fi 設定名稱及時間，沒有 Wi-Fi 密碼。
 
@@ -105,7 +108,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 輸出為 `dist/NetworkRecovery-v<產品版本>-dev-<建置時間>.exe` 及 SHA-256 摘要；`dist/current-build.txt` 記錄這次產物檔名。正式發行由 `release.ps1` 產生不含 dev 後綴的版本化 EXE，Windows ZIP 內檔名亦一致。也可透過 Visual Studio 開啟 `NetworkRecovery.csproj`。圖標由 `build-icons.ps1` 離線轉為 ICO 並嵌入 EXE，不必另帶圖標檔。EXE 尚未做發行者數位簽章。
 
-維護者使用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 0.2.4` 準備版本化附件；此指令只做本地驗證與封裝，不會發布。附件固定放在 `dist/releases/v<版本>/`。推送對應的 `v<版本>` 標籤後，`.github/workflows/release.yml` 會重新驗證並發布預發行 Release。
+維護者使用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 0.2.5` 準備版本化附件；此指令只做本地驗證與封裝，不會發布。附件固定放在 `dist/releases/v<版本>/`。推送對應的 `v<版本>` 標籤後，`.github/workflows/release.yml` 會重新驗證並發布預發行 Release。
 
 執行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run.ps1` 可檢查 Wi-Fi XML、密碼與啟動策略，唯讀查詢工作排程器，並短暫開啟示範視窗檢查按鈕遮擋與縮放（請先執行 build.ps1），不會儲存 Wi-Fi、操作網卡、安裝排程或重新啟動。
 
@@ -155,4 +158,4 @@ dist/                    建置產物
 
 v0.2.4 依使用者要求在 GitHub 顯示為最新版本（Latest），但不代表已完成全部實機驗收：使用者已回報先前斷網修復／重啟及安裝路徑錯誤修正成功；目前版本的開機觸發、暫停到期、跨重啟額度、進階重設／還原與完整升級還原仍待實機驗收。
 
-目前 GitHub 最新版本為 `v0.2.4`，EXE 產品版本為 `0.2.4`、檔案／manifest 版本為 `0.2.4.0`，在第一階段基礎上包含已授權的第二／第三階段功能。程式碼、文件和測試的通過狀態不等於已完成所有實機驗收。D0007～D0014 已納入 v0.2.1；D0009、D0010 維持既有單一外網判定及關閉睡眠前提。自訂多 Wi-Fi 優先順序與可調時間仍未實作。隔離測試不等於已完成掃描／重連、暫停、升級或進階修復還原的實機驗收。
+目前原始碼的 EXE 產品版本為 `0.2.5`、檔案／manifest 版本為 `0.2.5.0`，在第一階段基礎上包含已授權的第二／第三階段功能。`[Unreleased]` 的修正只包含在開發建置，既有的發行附件不會自動更新。程式碼、文件和測試的通過狀態不等於已完成所有實機驗收。D0007～D0014 已納入 v0.2.1；D0009、D0010 維持既有單一外網判定及關閉睡眠前提。自訂多 Wi-Fi 優先順序與可調時間仍未實作。隔離測試不等於已完成掃描／重連、暫停、升級或進階修復還原的實機驗收。

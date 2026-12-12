@@ -116,6 +116,19 @@ internal static class CountryProcessGuardChecks
         guard2.Tick(true, false, 123);
         Check(stops == 2, "fresh result after resume can act");
 
+        int staleStops = 0;
+        var quickPause = new CountryProcessGuard(delegate { return Task.FromResult("HK"); },
+            new[] { "demo" }, delegate { staleStops++; }, delegate { });
+        quickPause.Tick(true, false, 0, "before");
+        Check(((Task)pendingField.GetValue(quickPause)).Wait(3000), "initial lookup ready");
+        // The tray paused and cancelled entirely between two monitor polls.
+        quickPause.Tick(true, false, 5, "cancelled");
+        Check(staleStops == 0, "revision change discards the earlier result without a paused tick");
+        quickPause.Tick(true, false, 125, "cancelled");
+        Check(((Task)pendingField.GetValue(quickPause)).Wait(3000), "lookup after quick resume ready");
+        quickPause.Tick(true, false, 130, "cancelled");
+        Check(staleStops == 1, "fresh result still works after a quick pause");
+
         int errors = 0;
         var broken = new CountryProcessGuard(delegate { throw new IOException(); }, CountryProcessGuard.LegacyNames, delegate { stops++; }, delegate { errors++; });
         broken.Tick(true, false, 0);

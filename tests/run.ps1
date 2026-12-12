@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $compiler)) { $compiler = Join-Path $env:WINDIR
 $folder = Join-Path ([IO.Path]::GetTempPath()) ('NetworkRecovery-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $folder | Out-Null
 $exe = Join-Path $folder 'Checks.exe'
-& $compiler /nologo /target:exe /reference:System.dll /reference:System.Core.dll /reference:System.Xml.dll ('/out:' + $exe) (Join-Path $project 'src\Models.cs') (Join-Path $project 'src\Networking.cs') (Join-Path $PSScriptRoot 'NetworkingPureChecks.cs')
+& $compiler /nologo /target:exe /reference:System.dll /reference:System.Core.dll /reference:System.Xml.dll ('/out:' + $exe) (Join-Path $project 'src\Models.cs') (Join-Path $project 'src\Networking.cs') (Join-Path $project 'src\WifiSetup.cs') (Join-Path $PSScriptRoot 'NetworkingPureChecks.cs') (Join-Path $PSScriptRoot 'WifiSetupChecks.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
 & $exe
 if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
@@ -25,6 +25,13 @@ if ($exeName -notmatch '^NetworkRecovery-v\d+\.\d+\.\d+(-dev-\d{8}-\d{6})?\.exe$
 $application = Join-Path $project ('dist\' + $exeName)
 if (-not (Test-Path -LiteralPath $application)) { throw 'Run build.ps1 before tests.' }
 Copy-Item -LiteralPath $application -Destination $folder
+# Run the monitor state machine only with an injected fake clock, storage and actions.
+$loopExe = Join-Path $folder 'RecoveryMonitorChecks.exe'
+& $compiler /nologo /target:exe ('/reference:' + $application) ('/out:' + $loopExe) (Join-Path $project 'src\RecoveryMonitor.cs') (Join-Path $PSScriptRoot 'RecoveryMonitorChecks.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Monitor loop test compilation failed.' }
+& $loopExe
+if ($LASTEXITCODE -ne 0) { throw 'Monitor loop tests failed.' }
+
 $schedulerExe = Join-Path $folder 'SchedulerReadChecks.exe'
 & $compiler /nologo /target:exe ('/reference:' + $application) ('/out:' + $schedulerExe) (Join-Path $PSScriptRoot 'SchedulerReadChecks.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Scheduler test compilation failed.' }

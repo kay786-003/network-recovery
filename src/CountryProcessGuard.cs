@@ -25,6 +25,7 @@ namespace NetworkRecovery
         private readonly Action<string> stop;
         private readonly Action<string> log;
         private Task<string> pending;
+        private string pendingRevision;
         private bool discard;
         private double nextLookup;
 
@@ -69,9 +70,10 @@ namespace NetworkRecovery
             return SanitizeNames(config.GuardProcessNames);
         }
 
-        internal void Tick(bool enabled, bool paused, double now)
+        internal void Tick(bool enabled, bool paused, double now, string pauseRevision = "")
         {
-            if (!enabled || paused) discard = true;
+            // The tray can pause and resume between two monitor ticks.
+            if (!enabled || paused || pendingRevision != pauseRevision) discard = true;
             if (pending != null)
             {
                 if (!pending.IsCompleted) return;
@@ -99,6 +101,7 @@ namespace NetworkRecovery
             }
             if (!enabled || paused || now < nextLookup) return;
             discard = false;
+            pendingRevision = pauseRevision;
             pending = Task.Run(lookup);
         }
 

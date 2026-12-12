@@ -23,20 +23,21 @@ namespace NetworkRecovery
             int glyph = Theme.S(16);
             status.Tag = "header"; status.Font = Theme.Font(9.5F, true); status.Image = Theme.DotImage(Theme.Neutral, glyph);
             menu.Items.Add(status); menu.Items.Add(new ToolStripSeparator());
-            pauses = TrayPauseMenu.Create(async delegate(int duration) { await Run(delegate { MonitorControl.TogglePause(duration); }); });
+            pauses = TrayPauseMenu.Create(async delegate(int duration) { RecoveryEngine.WriteLog("系統匣 切換暫停時數=" + duration); await Run(delegate { MonitorControl.TogglePause(duration); }); });
             menu.Items.AddRange(pauses);
             menu.Items.Add(new ToolStripSeparator());
             menu.Opening += delegate { RefreshPauseChecks(); };
-            menu.Items.Add("監控工具", Theme.GlyphImage('', Theme.Ink, glyph), delegate { ShowTools(); });
-            menu.Items.Add("開啟設定", Theme.GlyphImage('', Theme.Ink, glyph), delegate { OpenSettings(); });
+            menu.Items.Add("監控工具", Theme.GlyphImage('', Theme.Ink, glyph), delegate { RecoveryEngine.WriteLog("系統匣 監控工具"); ShowTools(); });
+            menu.Items.Add("開啟設定", Theme.GlyphImage('', Theme.Ink, glyph), delegate { RecoveryEngine.WriteLog("系統匣 開啟設定"); OpenSettings(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("關閉系統匣（監控繼續）", Theme.GlyphImage('', Theme.Ink, glyph), delegate {
+                RecoveryEngine.WriteLog("系統匣 關閉系統匣");
                 if (toolsWindow != null && !toolsWindow.IsDisposed && toolsWindow.IsBusy)
                     MessageBox.Show("網路操作進行中，請完成後再關閉系統匣。", "Network Recovery");
                 else ExitThread();
             });
             icon = new NotifyIcon { Icon = AppIcons.Application, Text = "Network Recovery", ContextMenuStrip = menu, Visible = true };
-            icon.DoubleClick += delegate { OpenSettings(); };
+            icon.DoubleClick += delegate { RecoveryEngine.WriteLog("系統匣 雙擊開啟設定"); OpenSettings(); };
             timer.Interval = 5000;
             timer.Tick += async delegate { await UpdateStatus(); };
             timer.Start();
@@ -51,7 +52,7 @@ namespace NetworkRecovery
                 if (settingsProcess != null) settingsProcess.Dispose();
                 settingsProcess = Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true });
             }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "Network Recovery", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            catch (Exception ex) { RecoveryEngine.WriteLog("系統匣 操作失敗 " + ex.GetBaseException().GetType().Name); MessageBox.Show(ex.Message, "Network Recovery", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
         private void ShowTools()
         {
@@ -61,7 +62,7 @@ namespace NetworkRecovery
         private async Task Run(Action action)
         {
             try { await Task.Run(action); if (!disposed) { RefreshPauseChecks(); await UpdateStatus(); } }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "Network Recovery", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            catch (Exception ex) { RecoveryEngine.WriteLog("系統匣 操作失敗 " + ex.GetBaseException().GetType().Name); MessageBox.Show(ex.Message, "Network Recovery", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
         private async Task UpdateStatus()
         {

@@ -100,17 +100,20 @@ namespace NetworkRecovery
             list.SizeChanged += delegate { FitColumns(); };
             summary.TextChanged += delegate { FitLayout(); };
             list.ItemChecked += delegate(object sender, ItemCheckedEventArgs e) { if (!loading) Toggle(e.Item); };
+            search.Leave += delegate { if (search.Modified) { Audit("已編輯搜尋條件"); search.Modified = false; } };
             search.TextChanged += delegate { Render(); };
             search.HandleCreated += delegate { SendMessage(search.Handle, 0x1501, (IntPtr)1, "搜尋名稱或描述"); };
-            refresh.Click += async delegate { await RefreshList(); };
-            ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
-            cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            refresh.Click += async delegate { Audit("重新整理"); await RefreshList(); };
+            ok.Click += delegate { Audit("確定"); DialogResult = DialogResult.OK; Close(); };
+            cancel.Click += delegate { Audit("取消"); DialogResult = DialogResult.Cancel; Close(); };
             timer.Interval = 3000;
             timer.Tick += async delegate { await RefreshList(); };
             Shown += async delegate { await RefreshList(); if (!demo && !IsDisposed) timer.Start(); search.Focus(); };
             FormClosed += delegate { timer.Stop(); timer.Dispose(); };
             UpdateSummary();
         }
+
+        void Audit(string message) { if (!demo) RecoveryEngine.WriteLog("選擇程序 " + message); }
 
         internal string[] SelectedNames
         { get { return CountryProcessGuard.SanitizeNames(selected.OrderBy(n => n, StringComparer.OrdinalIgnoreCase)); } }
@@ -155,10 +158,12 @@ namespace NetworkRecovery
         void Toggle(ListViewItem item)
         {
             string name = (string)item.Tag;
+            Audit((item.Checked ? "勾選 " : "取消勾選 ") + name);
             if (!item.Checked) selected.Remove(name);
             else if (selected.Count >= CountryProcessGuard.MaxNames && !selected.Contains(name))
             {
                 loading = true; item.Checked = false; loading = false;
+                Audit("超過程序數上限");
                 summary.Text = "最多只能選擇 " + CountryProcessGuard.MaxNames + " 個程序。"; summary.ForeColor = Theme.Danger;
                 return;
             }

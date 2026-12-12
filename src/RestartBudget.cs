@@ -24,6 +24,7 @@ namespace NetworkRecovery
         public const double WindowSeconds = 4 * 60 * 60;
         private readonly List<double> requests = new List<double>();
         public string ResumeRevision = "";
+        public bool IsFallback { get; private set; }
 
         public RestartBudget(RestartHistory history, string bootId, double uptime, DateTime utc)
         {
@@ -54,6 +55,14 @@ namespace NetworkRecovery
             if (externalResponse) requests.Clear();
         }
 
+        public bool TryResume(string revision)
+        {
+            if (String.IsNullOrEmpty(revision) || revision == ResumeRevision) return false;
+            requests.Clear();
+            ResumeRevision = revision;
+            return true;
+        }
+
         public bool TryReserve(double uptime)
         {
             requests.RemoveAll(delegate(double request) { return uptime - request >= WindowSeconds; });
@@ -74,6 +83,7 @@ namespace NetworkRecovery
         public static RestartBudget Blocked(double uptime)
         {
             RestartBudget result = new RestartBudget(null, null, uptime, DateTime.UtcNow);
+            result.IsFallback = true;
             for (int i = 0; i < Limit; i++) result.requests.Add(uptime);
             return result;
         }

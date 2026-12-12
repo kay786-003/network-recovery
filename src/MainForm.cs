@@ -62,6 +62,9 @@ namespace NetworkRecovery
         readonly Button refreshWifi = new ThemedButton { Glyph = '' };
         readonly System.Windows.Forms.Timer statusTimer = new System.Windows.Forms.Timer();
         AppConfig saved;
+        bool networkEdited;
+        bool processListConfirmed;
+        bool passwordEditLogged;
         bool busy;
         bool loading;
         bool populating;
@@ -98,20 +101,39 @@ namespace NetworkRecovery
             BuildLayout();
             content.ResumeLayout(true);
             ResumeLayout(false);
-            adapters.SelectedIndexChanged += delegate { if (!populating) AdapterChanged(); };
+            adapters.SelectedIndexChanged += delegate {
+                if (populating) return;
+                if (SelectedAdapter != null)
+                {
+                    networkEdited = true;
+                    Audit("選擇網卡 " + SelectedAdapter.Name);
+                }
+                AdapterChanged();
+            };
             adapters.SizeChanged += delegate { FitAdapterColumns(); };
             adapters.ClientSizeChanged += delegate { FitAdapterColumns(); };
             networks.SelectedIndexChanged += delegate { if (!loading) NetworkChanged(); };
             reconnect.CheckedChanged += delegate { UpdateWifiControls(); };
-            toggleSetup.Click += delegate { SetCollapsed(!setupCollapsed, true); };
+            networks.SelectionChangeCommitted += delegate { networkEdited = true; if (SelectedNetwork != null) Audit("選擇 Wi-Fi " + SelectedNetwork.Ssid); };
+            reconnect.Click += delegate { networkEdited = true; Audit("重新連線 Wi-Fi=" + reconnect.Checked); };
+            replacePassword.Click += delegate { Audit("更新已儲存的密碼=" + replacePassword.Checked); };
+            showPassword.Click += delegate { Audit("顯示密碼=" + showPassword.Checked); };
+            autoConnect.Click += delegate { Audit("Windows 自動連線=" + autoConnect.Checked); };
+            countryGuard.Click += delegate { Audit("啟用地區程序保護=" + countryGuard.Checked); };
+            password.TextChanged += delegate {
+                if (!password.Modified || passwordEditLogged || !password.Focused) return;
+                passwordEditLogged = true; Audit("密碼已編輯");
+            };
+            password.Leave += delegate { passwordEditLogged = false; password.Modified = false; };
+            toggleSetup.Click += delegate { Audit(setupCollapsed ? "展開網路設定" : "收合網路設定"); SetCollapsed(!setupCollapsed, true); };
             scroller.Scroll += delegate { if (footerPinned) FitFooter(); };
             showPassword.CheckedChanged += delegate { password.UseSystemPasswordChar = !showPassword.Checked; };
             replacePassword.CheckedChanged += delegate { password.Clear(); UpdateWifiControls(); if (password.Visible) password.Focus(); };
-            refreshAdapters.Click += delegate { LoadAdapters(); };
-            refreshWifi.Click += async delegate { await LoadNetworks(true); };
-            pickProcesses.Click += delegate { PickProcesses(); };
-            start.Click += async delegate { await EnableMonitoring(); };
-            stop.Click += async delegate { await StopMonitoring(); };
+            refreshAdapters.Click += delegate { Audit("重新整理網卡"); LoadAdapters(); };
+            refreshWifi.Click += async delegate { Audit("重新掃描 Wi-Fi"); await LoadNetworks(true); };
+            pickProcesses.Click += delegate { Audit("選擇程序"); PickProcesses(); };
+            start.Click += async delegate { Audit("儲存並啟用"); await EnableMonitoring(); };
+            stop.Click += async delegate { Audit("停止監控"); await StopMonitoring(); };
             statusTimer.Interval = 5000;
             statusTimer.Tick += delegate { RefreshStatus(); };
             Shown += delegate
@@ -505,11 +527,11 @@ namespace NetworkRecovery
             footer.Controls.Add(notice, 0, 0); footer.SetColumnSpan(notice, 3);
             ThemedButton settings = new ThemedButton { Glyph = '', Anchor = AnchorStyles.Left };
             Theme.StyleButton(settings, "Windows Wi-Fi 設定", 3);
-            settings.Click += delegate { if (!preview) Process.Start(new ProcessStartInfo("explorer.exe", "ms-settings:network-wifi") { UseShellExecute = true }); };
+            settings.Click += delegate { Audit("Windows Wi-Fi 設定"); if (!preview) Process.Start(new ProcessStartInfo("explorer.exe", "ms-settings:network-wifi") { UseShellExecute = true }); };
             ThemedButton tools = new ThemedButton { Glyph = '', Anchor = AnchorStyles.Left };
             Theme.StyleButton(tools, "監控工具", 3);
             tools.Margin = new Padding(S(4), 0, 0, 0);
-            tools.Click += delegate {
+            tools.Click += delegate { Audit("監控工具");
                 if (busy) return;
                 if (toolsWindow == null || toolsWindow.IsDisposed) { toolsWindow = new MonitorToolsForm(preview); toolsWindow.Show(this); }
                 else toolsWindow.Activate();
@@ -751,7 +773,7 @@ namespace NetworkRecovery
             WifiNetwork wifi = SelectedNetwork;
             replacePassword.Visible = wireless && reconnect.Checked && wifi != null && wifi.HasSavedProfile && !wifi.IsOpen && wifi.IsSupportedPersonal;
             replacePassword.Enabled = !busy;
-            bool needsPassword = wireless && reconnect.Checked && wifi != null && (!wifi.HasSavedProfile || replacePassword.Checked) && !wifi.IsOpen && wifi.IsSupportedPersonal;
+            bool needsPassword = wireless && reconnect.Checked && wifi != null && wifi.NeedsPassword(replacePassword.Checked);
             passwordLabel.Visible = passwordFrame.Visible = password.Visible = showPassword.Visible = needsPassword;
             password.Enabled = showPassword.Enabled = needsPassword && !busy;
             autoConnect.Visible = wireless && reconnect.Checked;
@@ -762,41 +784,83 @@ namespace NetworkRecovery
             ResizeContent();
         }
 
+        void Audit(string message) { if (!preview) RecoveryEngine.WriteLog("設定視窗 " + message); }
+
+        void AuditValidation(string reason)
+        {
+            Audit("無法儲存 " + reason);
+            ShowNotice(reason, true);
+        }
+
+        string PasswordForSetup(WifiNetwork wifi)
+        {
+            // Folding the parent card hides the text box without changing the user's edit.
+            return wifi != null && wifi.NeedsPassword(replacePassword.Checked) ? password.Text : "";
+        }
+
         async Task EnableMonitoring()
         {
             AdapterInfo adapter = SelectedAdapter;
             if (adapter == null || busy || preview) return;
             WifiNetwork wifi = SelectedNetwork;
             bool useWifi = adapter.IsWireless && reconnect.Checked;
-            if (useWifi && wifi == null) { SetCollapsed(false, true); ShowNotice("請先選擇要自動重連的 Wi-Fi。", true); return; }
-            if (useWifi && !wifi.HasSavedProfile && !wifi.IsOpen && !wifi.IsSupportedPersonal) { SetCollapsed(false, true); ShowNotice("請先使用 Windows 完成這個 Wi-Fi 的驗證，再重新整理清單。", true); return; }
-            if (useWifi && (!wifi.HasSavedProfile || replacePassword.Checked) && !wifi.IsOpen && String.IsNullOrEmpty(password.Text)) { SetCollapsed(false, true); ShowNotice("請輸入 Wi-Fi 密碼。", true); password.Focus(); return; }
-            if (countryGuard.Checked && guardNames.Length == 0) { ShowNotice("已啟用地區程序保護，請先按「選擇程序」選擇至少一個要結束的程序。", true); return; }
-            string enteredPassword = password.Visible ? password.Text : "";
+            // A scan can auto-select another profile. Only explicit network edits should override the saved settings.
+            bool guardOnly = saved != null && saved.CanApplyGuardOnly(countryGuard.Checked, processListConfirmed,
+                networkEdited || replacePassword.Checked || password.TextLength != 0);
+            bool setupWifi = useWifi && !guardOnly;
+            if (setupWifi && wifi == null) { SetCollapsed(false, true); AuditValidation("請先選擇要自動重連的 Wi-Fi。"); return; }
+            if (setupWifi && !wifi.HasSavedProfile && !wifi.IsOpen && !wifi.IsSupportedPersonal) { SetCollapsed(false, true); AuditValidation("請先使用 Windows 完成這個 Wi-Fi 的驗證，再重新整理清單。"); return; }
+            string enteredPassword = setupWifi ? PasswordForSetup(wifi) : "";
+            if (setupWifi && wifi.NeedsPassword(replacePassword.Checked) && String.IsNullOrEmpty(enteredPassword)) { SetCollapsed(false, true); AuditValidation("請輸入 Wi-Fi 密碼。"); password.Focus(); return; }
+            if (countryGuard.Checked && guardNames.Length == 0) { AuditValidation("已啟用地區程序保護，請先按「選擇程序」選擇至少一個要結束的程序。"); return; }
             busy = true; networkRequest++; adapters.Enabled = false; refreshAdapters.Enabled = false; stop.Enabled = false; UpdateWifiControls(); start.Text = "正在啟用…";
             ShowNotice("正在儲存設定並啟用背景監控…", false);
+            string stage = "取得操作鎖";
+            bool guardEnabled = countryGuard.Checked;
+            string[] names = (string[])guardNames.Clone();
+            Audit("開始儲存 模式=" + (guardOnly ? "僅地區保護" : "網路設定") + " 地區保護=" + guardEnabled + " 程序=" + String.Join("、", names));
             try
             {
-                AppConfig config = new AppConfig { AdapterId = adapter.Id, AdapterName = adapter.Name, ReconnectWifi = useWifi, WifiSsidHex = useWifi ? wifi.SsidHex : "", CountryProcessGuard = countryGuard.Checked, GuardProcessNames = (string[])guardNames.Clone() };
+                AppConfig config = guardOnly ? null : new AppConfig { AdapterId = adapter.Id, AdapterName = adapter.Name, ReconnectWifi = useWifi, WifiSsidHex = useWifi ? wifi.SsidHex : "" };
                 await Task.Run(delegate {
                     using (ActionLease action = new ActionLease(1000))
                     {
-                    if (useWifi)
-                    {
-                        config.WifiProfileName = NetworkManager.ConfigureWifi(new Guid(adapter.Id), wifi, enteredPassword);
-                        NetworkManager.Connect(new Guid(adapter.Id), config.WifiProfileName);
-                        if (!NetworkManager.WaitForConnection(new Guid(adapter.Id), config.WifiProfileName, 30000))
-                            throw new InvalidOperationException("Wi-Fi 尚未成功連線，監控未切換。請確認訊號與密碼；若密碼錯誤，請重新掃描、選擇該 Wi-Fi，勾選『更新已儲存的密碼』後再試。" );
-                    }
-                    AppInstaller.Install(config);
+                        if (guardOnly)
+                        {
+                            stage = "讀取已儲存設定";
+                            config = AppInstaller.LoadConfig();
+                            if (config == null) throw new InvalidOperationException("找不到已儲存的網路設定，請重新開啟設定視窗。");
+                        }
+                        config.CountryProcessGuard = guardEnabled;
+                        config.GuardProcessNames = names;
+                        Action install = delegate {
+                            stage = "套用監控設定";
+                            AppInstaller.Install(config);
+                        };
+                        if (setupWifi)
+                        {
+                            stage = "設定 Wi-Fi";
+                            Audit(stage + " " + wifi.Ssid);
+                            Guid id = new Guid(adapter.Id);
+                            NetworkManager.ConfigureWifi(id, wifi, enteredPassword, delegate(string profile) {
+                                config.WifiProfileName = profile;
+                                stage = "確認 Wi-Fi 連線";
+                                Audit("要求連線 " + wifi.Ssid);
+                                if (!NetworkManager.ConnectAndWait(id, profile, wifi.HasSavedProfile && enteredPassword.Length > 0, 30000))
+                                    throw new InvalidOperationException("未確認 Wi-Fi 成功連線，監控未切換。請確認訊號與密碼後重試。");
+                                install();
+                            });
+                        }
+                        else install();
                     }
                 });
-                saved = config; password.Clear();
+                saved = config; networkEdited = false; processListConfirmed = false; password.Clear(); replacePassword.Checked = false;
+                Audit("儲存並啟用成功 網卡=" + config.AdapterName + " 重新連線=" + config.ReconnectWifi + " Wi-Fi 設定檔=" + config.WifiProfileName);
                 SetCollapsed(true, true);
                 ShowNotice("已啟用。關閉這個視窗後，監控仍會在背景和每次開機後執行。", false);
                 RefreshStatus();
             }
-            catch (Exception ex) { if (useWifi) SetCollapsed(false, true); ShowNotice(ex.Message, true); }
+            catch (Exception ex) { Audit("儲存失敗 階段=" + stage + " 錯誤=" + ex.GetBaseException().GetType().Name); if (setupWifi) SetCollapsed(false, true); ShowNotice(ex.Message, true); }
             finally { enteredPassword = null; busy = false; adapters.Enabled = true; refreshAdapters.Enabled = true; stop.Enabled = true; start.Text = "儲存並啟用"; UpdateWifiControls(); RefreshStatus(); }
         }
 
@@ -804,8 +868,8 @@ namespace NetworkRecovery
         {
             if (preview || busy) return;
             busy = true; stop.Enabled = false; UpdateWifiControls();
-            try { await Task.Run(delegate { AppInstaller.Stop(); }); ShowNotice("已停止本應用的自動修復與重啟。", false); RefreshStatus(); }
-            catch (Exception ex) { ShowNotice(ex.Message, true); }
+            try { await Task.Run(delegate { AppInstaller.Stop(); }); Audit("停止監控成功"); ShowNotice("已停止本應用的自動修復與重啟。", false); RefreshStatus(); }
+            catch (Exception ex) { Audit("停止監控失敗 " + ex.GetBaseException().GetType().Name); ShowNotice(ex.Message, true); }
             finally { busy = false; stop.Enabled = true; UpdateWifiControls(); }
         }
 
@@ -843,6 +907,7 @@ namespace NetworkRecovery
             {
                 if (picker.ShowDialog(this) != DialogResult.OK) return;
                 guardNames = picker.SelectedNames;
+                processListConfirmed = true;
             }
             UpdateGuardTargets();
             ShowNotice("已更新要結束的程序；按「儲存並啟用」後生效。", false);

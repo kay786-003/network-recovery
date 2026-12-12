@@ -94,6 +94,23 @@ class UiLayoutChecks
         Check(!((ScrollableControl)Field(form, "scroller")).VerticalScroll.Visible, "Unfolded page scrolls although it fits.");
         CheckFlow(form, null); CheckFooter(form);
     }
+    static void CheckFoldedPassword(MainForm form)
+    {
+        var replace = (CheckBox)Field(form, "replacePassword");
+        var field = (TextBox)Field(form, "password");
+        var wifi = (WifiNetwork)((ComboBox)Field(form, "networks")).SelectedItem;
+        var capture = typeof(MainForm).GetMethod("PasswordForSetup", BindingFlags.NonPublic | BindingFlags.Instance);
+        replace.Checked = true;
+        try
+        {
+            field.Text = new string('x', 8);
+            SetCollapsed(form, true);
+            Check(!field.Visible && field.TextLength > 0, "demo field hidden with an edit");
+            Check((string)capture.Invoke(form, new object[] { wifi }) == field.Text, "folded update keeps the edited value");
+            Check((string)capture.Invoke(form, new object[] { new WifiNetwork { IsOpen = true } }) == "", "open networks ignore stale edits");
+        }
+        finally { field.Clear(); replace.Checked = false; SetCollapsed(form, false); }
+    }
     [STAThread] static void Main()
     {
         try { Run(); }
@@ -114,6 +131,7 @@ class UiLayoutChecks
         {
             form.Show(); Application.DoEvents(); CheckFooter(form);
             CheckFoldAndVersion(form);
+            CheckFoldedPassword(form);
             Check(!((CheckBox)Field(form, "countryGuard")).Checked, "Country guard defaults off in demo mode.");
             ((CheckBox)Field(form, "countryGuard")).Checked = true;
             if (Theme.Scale == 1.0F)

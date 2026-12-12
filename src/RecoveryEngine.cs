@@ -45,144 +45,61 @@ namespace NetworkRecovery
             if (config.CountryProcessGuard) ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             var countryGuard = new CountryProcessGuard(CountryProcessGuard.LookupAsync, CountryProcessGuard.EffectiveNames(config),
                 delegate(string name) { CountryProcessGuard.StopNamedProcesses(name, WriteLog); }, WriteLog);
-            double graceEnd = StartupPolicy.GraceDeadline(BootClock.Seconds, config.StartupGraceSeconds);
-            double? failureSince = null, repairedAt = null;
-            bool everOnline = false, targetAbsent = false;
-            double nextScan = 0;
-            int candidateIndex = 0;
-            string observationRevision = "";
-            string target = config.WifiSsidHex;
-            RestartBudget budget = LoadRestartBudget(bootId);
-            bool dirty = !SaveRestartBudget(budget, bootId);
+            var monitor = new RecoveryMonitor(config, new WindowsRecoveryActions(bootId, adapterId, config.WifiProfileName));
             WriteLog("Monitor started; offline=" + config.OfflineSeconds + "s, recovery=" + config.RepairSeconds + "s.");
             while (true)
             {
                 bool online = InternetAvailable(3000);
-                double now = BootClock.Seconds;
                 try
                 {
                     using (ActionLease action = new ActionLease(1000))
                     {
-                        budget = LoadRestartBudget(bootId);
                         PauseState pause = MonitorControl.Read();
                         if (pause.Hours > 0 && pause.BootId != bootId)
                         {
                             pause.Anchor(bootId, BootClock.Seconds, DateTime.UtcNow);
                             StateFile.Write(AppPaths.ControlFile, pause);
                         }
-                        if (observationRevision != pause.ObservationRevision)
-                        {
-                            observationRevision = pause.ObservationRevision;
-                            failureSince = null; repairedAt = null; graceEnd = 0;
-                        }
                         bool paused = MonitorControl.IsPaused(pause);
-                        countryGuard.Tick(config.CountryProcessGuard, paused, BootClock.Seconds);
-                        if (!paused && budget.ResumeRevision != pause.Revision)
-                        {
-                            budget.ObserveInternet(true); // Explicit D0012 resume resets the window.
-                            budget.ResumeRevision = pause.Revision;
-                            dirty = true;
-                            failureSince = null; repairedAt = null; graceEnd = 0;
-                        }
-                        if (online)
-                        {
-                            if (failureSince.HasValue) WriteLog("Internet connection restored; recovery cancelled.");
-                            everOnline = true; failureSince = null; repairedAt = null; nextScan = 0; candidateIndex = 0;
-                            if (budget.HasHistory) { budget.ObserveInternet(true); dirty = true; }
-                        }
-                        if (dirty) dirty = !SaveRestartBudget(budget, bootId);
-                        if (paused)
-                        {
-                            failureSince = null; repairedAt = null;
-                            MonitorControl.Publish("已暫停", online);
-                        }
-                        else if (online) MonitorControl.Publish("正常", true);
-                        else
-                        {
-                            if (config.ReconnectWifi && now >= graceEnd && now >= nextScan)
-                            {
-                                bool previousAbsent = targetAbsent;
-                                targetAbsent = false;
-                                try
-                                {
-                                    NetworkManager.Scan(adapterId);
-                                    Thread.Sleep(2000);
-                                    List<WifiNetwork> networks = NetworkManager.GetNetworks(adapterId);
-                                    if (String.IsNullOrEmpty(target))
-                                    {
-                                        try { target = NetworkManager.GetProfileSsid(adapterId, config.WifiProfileName); }
-                                        catch (Exception ex) { WriteLog("Primary profile identity unavailable: " + ex.GetType().Name); }
-                                    }
-                                    targetAbsent = WifiRecoveryPolicy.TargetAbsent(networks, target, config.WifiProfileName);
-                                    List<string> candidates = WifiRecoveryPolicy.Candidates(networks, config.WifiProfileName);
-                                    if (previousAbsent && !targetAbsent)
-                                    {
-                                        candidateIndex = 0;
-                                        failureSince = BootClock.Seconds; repairedAt = null; graceEnd = 0;
-                                    }
-                                    if (candidates.Count > 0)
-                                    {
-                                        string profile = candidates[candidateIndex++ % candidates.Count];
-                                        NetworkManager.Connect(adapterId, profile); // Existing Windows credentials only.
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    // A failed connection must not undo a successful absent-target scan.
-                                    WriteLog("Wi-Fi scan/reconnect failed: " + ex.GetType().Name);
-                                }
-                                nextScan = BootClock.Seconds + 30;
-                            }
-                            now = BootClock.Seconds;
-                            if (targetAbsent)
-                            {
-                                failureSince = null; repairedAt = null;
-                                MonitorControl.Publish("等待目標 Wi-Fi（持續掃描）", false);
-                            }
-                            else
-                            {
-                                if (!failureSince.HasValue) failureSince = !everOnline && graceEnd > 0 ? 0 : now;
-                                if (!repairedAt.HasValue && StartupPolicy.ShouldRepair(now, failureSince.Value,
-                                    graceEnd, everOnline, config.OfflineSeconds))
-                                {
-                                    MonitorControl.Publish("修復中", false);
-                                    try
-                                    {
-                                        NetworkManager.RestartAdapter(adapterId);
-                                        if (config.ReconnectWifi && !String.IsNullOrWhiteSpace(config.WifiProfileName))
-                                            NetworkManager.Connect(adapterId, config.WifiProfileName);
-                                    }
-                                    catch (Exception ex) { WriteLog("Adapter repair failed: " + ex.GetType().Name); }
-                                    repairedAt = BootClock.Seconds;
-                                }
-                                else if (repairedAt.HasValue && now - repairedAt.Value >= config.RepairSeconds)
-                                {
-                                    // Recheck after scan/connect operations; Wi-Fi alone never clears the budget.
-                                    if (InternetAvailable(3000))
-                                    {
-                                        budget.ObserveInternet(true); dirty = true;
-                                        failureSince = null; repairedAt = null; everOnline = true;
-                                    }
-                                    else
-                                    {
-                                        RequestRestart(budget, bootId, "修復後 " + config.RepairSeconds + " 秒仍無外網");
-                                        failureSince = BootClock.Seconds; repairedAt = null; graceEnd = 0;
-                                    }
-                                }
-                                else MonitorControl.Publish(repairedAt.HasValue ? "修復後觀察中" : "無外網，等待修復", false);
-                            }
-                        }
+                        countryGuard.Tick(config.CountryProcessGuard, paused, BootClock.Seconds, pause.Revision);
+                        monitor.Tick(online, pause, paused);
                     }
                 }
                 catch (Exception ex)
                 {
-                    // Invalid control state cannot accidentally resume destructive actions.
                     countryGuard.Tick(false, true, BootClock.Seconds);
                     WriteLog("Automatic actions deferred: " + ex.GetType().Name);
                     MonitorControl.Publish("等待操作完成或檢查控制狀態", online);
                 }
                 Thread.Sleep(5000);
             }
+        }
+
+        private sealed class WindowsRecoveryActions : IRecoveryActions
+        {
+            private readonly string bootId, primary;
+            private readonly Guid adapter;
+            internal WindowsRecoveryActions(string bootId, Guid adapter, string primary)
+            { this.bootId = bootId; this.adapter = adapter; this.primary = primary; }
+
+            public double Seconds { get { return BootClock.Seconds; } }
+            public RestartBudget LoadBudget() { return LoadRestartBudget(bootId); }
+            public bool SaveBudget(RestartBudget budget) { return SaveRestartBudget(budget, bootId); }
+            public bool InternetAvailable() { return RecoveryEngine.InternetAvailable(3000); }
+            public List<WifiNetwork> Scan(bool finalCheck)
+            {
+                NetworkManager.Scan(adapter);
+                // WlanScan is asynchronous. Allow the full driver scan interval before a reboot decision.
+                Thread.Sleep(finalCheck ? 4000 : 2000);
+                return NetworkManager.GetNetworks(adapter);
+            }
+            public string ReadPrimarySsid() { return NetworkManager.GetProfileSsid(adapter, primary); }
+            public void Connect(string profile) { NetworkManager.Connect(adapter, profile); }
+            public void RestartAdapter() { NetworkManager.RestartAdapter(adapter); }
+            public void WriteRestartReason(string reason) { WriteRequiredLog("準備重新啟動：" + reason); }
+            public int Shutdown() { return AppInstaller.ExecuteSystem("shutdown.exe", "/r /f /t 0", 10000); }
+            public void Publish(string state, bool online) { MonitorControl.Publish(state, online); }
+            public void Log(string message) { WriteLog(message); }
         }
 
         internal static RestartBudget LoadRestartBudget(string bootId)
@@ -199,32 +116,19 @@ namespace NetworkRecovery
             }
         }
 
-        internal static bool RequestRestart(RestartBudget budget, string bootId, string reason)
-        {
-            try
-            {
-                return RestartRequest.Execute(delegate {
-                    if (budget.TryReserve(BootClock.Seconds)) return true;
-                    WriteLog("已達 4 小時重啟上限，改為修復網卡。"); return false;
-                }, delegate { return SaveRestartBudget(budget, bootId); },
-                delegate { WriteRequiredLog("準備重新啟動：" + reason); },
-                delegate {
-                    int result = AppInstaller.ExecuteSystem("shutdown.exe", "/r /f /t 0", 10000);
-                    if (result != 0) WriteLog("Windows restart request failed, exit=" + result + ".");
-                    return result;
-                });
-            }
-            catch (Exception ex) { WriteLog("Restart deferred: " + ex.GetType().Name); return false; }
-        }
-
         internal static void WriteRequiredLog(string message)
         {
-            AppInstaller.ProtectStatePath(AppPaths.LogFile);
-            using (FileStream stream = new FileStream(AppPaths.LogFile, FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (ActionLease writer = new ActionLease(3000, @"Global\NetworkRecoveryDailyLogV1"))
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(DateTime.UtcNow.ToString("o") + " " + message + Environment.NewLine);
-                stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(true);
+                DateTime now = DateTime.UtcNow;
+                string path = AppInstaller.PrepareDailyLog(now);
+                using (FileStream stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read))
+                {
+                    string line = message.Replace("\r", "\\r").Replace("\n", "\\n");
+                    byte[] bytes = Encoding.UTF8.GetBytes(now.ToString("o") + " " + line + Environment.NewLine);
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
             }
         }
 
@@ -254,10 +158,11 @@ namespace NetworkRecovery
                 try
                 {
                     List<Task<bool>> pending = new List<Task<bool>>();
-                    for (int index = 0; index < 3; index++)
+                    CancellationToken token = cancellation.Token;
+                    for (int index = 0; index < ProbeUrls.Length; index++)
                     {
                         int probeIndex = index;
-                        pending.Add(Task.Run(delegate { return ProbeAsync(probeIndex, cancellation.Token); }));
+                        pending.Add(Task.Run(delegate { return ProbeAsync(probeIndex, token); }));
                     }
                     while (pending.Count > 0)
                     {
@@ -276,37 +181,34 @@ namespace NetworkRecovery
             }
         }
 
+        private static readonly HttpClient ProbeClient = new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+            MaxResponseContentBufferSize = 32768
+        };
+        private static readonly string[] ProbeUrls = { "http://www.msftconnecttest.com/connecttest.txt",
+            "https://www.cloudflare.com/cdn-cgi/trace", "https://www.google.com/generate_204" };
+
         private static async Task<bool> ProbeAsync(int index, CancellationToken token)
         {
             try
             {
-                string[] urls = { "http://www.msftconnecttest.com/connecttest.txt",
-                    "https://www.cloudflare.com/cdn-cgi/trace", "https://www.google.com/generate_204" };
-                using (HttpClientHandler handler = new HttpClientHandler())
+                using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, ProbeUrls[index]))
                 {
-                    handler.AllowAutoRedirect = false;
-                    handler.UseCookies = false;
-                    using (HttpClient client = new HttpClient(handler))
+                    request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+                    using (HttpResponseMessage response = await ProbeClient.SendAsync(request,
+                        HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false))
                     {
-                        client.Timeout = Timeout.InfiniteTimeSpan;
-                        client.MaxResponseContentBufferSize = 32768;
-                        using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, urls[index]))
+                        if (index == 2) return response.StatusCode == HttpStatusCode.NoContent;
+                        if (response.StatusCode != HttpStatusCode.OK) return false;
+                        string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        if (index == 0) return body == "Microsoft Connect Test";
+                        foreach (string line in body.Split('\n'))
                         {
-                            request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
-                            using (HttpResponseMessage response = await client.SendAsync(request,
-                                HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false))
-                            {
-                                if (index == 2) return response.StatusCode == HttpStatusCode.NoContent;
-                                if (response.StatusCode != HttpStatusCode.OK) return false;
-                                string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                                if (index == 0) return body == "Microsoft Connect Test";
-                                foreach (string line in body.Split('\n'))
-                                {
-                                    if (!line.StartsWith("ip=", StringComparison.Ordinal)) continue;
-                                    IPAddress address;
-                                    return IPAddress.TryParse(line.Substring(3).Trim(), out address);
-                                }
-                            }
+                            if (!line.StartsWith("ip=", StringComparison.Ordinal)) continue;
+                            IPAddress address;
+                            return IPAddress.TryParse(line.Substring(3).Trim(), out address);
                         }
                     }
                 }
@@ -317,17 +219,7 @@ namespace NetworkRecovery
 
         internal static void WriteLog(string message)
         {
-            try
-            {
-                if (!Directory.Exists(AppPaths.Data)) return;
-                if (File.Exists(AppPaths.LogFile) && new FileInfo(AppPaths.LogFile).Length > 1048576)
-                {
-                    string previous = AppPaths.LogFile + ".1";
-                    if (File.Exists(previous)) File.Delete(previous);
-                    File.Move(AppPaths.LogFile, previous);
-                }
-                File.AppendAllText(AppPaths.LogFile, DateTime.UtcNow.ToString("o") + " " + message + Environment.NewLine);
-            }
+            try { WriteRequiredLog(message); }
             catch { /* A logging error must not stop recovery. */ }
         }
     }
@@ -729,6 +621,19 @@ namespace NetworkRecovery
             CheckStatePath(path);
             CreateProtectedDirectory(AppPaths.Data);
             ProtectExistingFile(path);
+        }
+
+        internal static string PrepareDailyLog(DateTime utc)
+        {
+            CreateProtectedDirectory(AppPaths.Data);
+            string folder = Path.Combine(AppPaths.Data, "logs");
+            RejectReparsePath(folder, true);
+            Directory.CreateDirectory(folder);
+            ApplyProtectedAcl(folder, true, false);
+            string path = Path.Combine(folder, "events-" + utc.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ".log");
+            RejectReparsePath(path, false);
+            if (File.Exists(path)) ApplyProtectedAcl(path, false, false);
+            return path;
         }
 
         internal static void PreparePrivateBackup()

@@ -72,6 +72,12 @@ namespace NetworkRecovery
         public string BootId;
         public double Updated;
         public bool Online;
+
+        // Describe considers a report stale after 90 seconds.
+        public bool NeedsUpdate(string state, bool online, string bootId, double now)
+        {
+            return State != state || Online != online || BootId != bootId || now < Updated || now - Updated >= 30;
+        }
     }
 
     // Serializes interactive repairs/pause requests with background network actions.
@@ -79,13 +85,14 @@ namespace NetworkRecovery
     public sealed class ActionLease : IDisposable
     {
         private Mutex mutex;
-        public ActionLease(int timeout)
+        public ActionLease(int timeout) : this(timeout, @"Global\NetworkRecoveryActionsV1") { }
+        internal ActionLease(int timeout, string mutexName)
         {
             MutexSecurity security = new MutexSecurity();
             foreach (WellKnownSidType sid in new[] { WellKnownSidType.BuiltinAdministratorsSid, WellKnownSidType.LocalSystemSid })
                 security.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(sid, null), MutexRights.FullControl, AccessControlType.Allow));
             bool created;
-            mutex = new Mutex(false, @"Global\NetworkRecoveryActionsV1", out created, security);
+            mutex = new Mutex(false, mutexName, out created, security);
             bool acquired = false;
             try { acquired = mutex.WaitOne(timeout); }
             catch (AbandonedMutexException) { acquired = true; }
@@ -122,6 +129,7 @@ namespace NetworkRecovery
 
     public static class MonitorControl
     {
+        private static MonitorStatus lastPublished;
         public static PauseState Read() { return StateFile.Read<PauseState>(AppPaths.ControlFile) ?? new PauseState(); }
         public static bool IsPaused(PauseState state)
         { return state.Remaining(BootClock.Id, BootClock.Seconds, DateTime.UtcNow) > 0; }
@@ -140,11 +148,19 @@ namespace NetworkRecovery
         {
             StateFile.Write(AppPaths.ControlFile, new PauseState { Revision = Guid.NewGuid().ToString("N"),
                 BootId = BootClock.Id, Started = BootClock.Seconds, StartedUtc = DateTime.UtcNow, Hours = hours });
+            RecoveryEngine.WriteLog(hours == 0 ? "監控 已取消暫停" : "監控 已暫停時數=" + hours);
         }
         public static void Publish(string state, bool online)
         {
-            try { StateFile.Write(AppPaths.StatusFile, new MonitorStatus {
-                State = state, Online = online, BootId = BootClock.Id, Updated = BootClock.Seconds }); }
+            try
+            {
+                double now = BootClock.Seconds;
+                string bootId = BootClock.Id;
+                if (lastPublished != null && !lastPublished.NeedsUpdate(state, online, bootId, now)) return;
+                var status = new MonitorStatus { State = state, Online = online, BootId = bootId, Updated = now };
+                StateFile.Write(AppPaths.StatusFile, status);
+                lastPublished = status;
+            }
             catch (Exception ex) { RecoveryEngine.WriteLog("Status write failed: " + ex.GetType().Name); }
         }
         public static string Describe()

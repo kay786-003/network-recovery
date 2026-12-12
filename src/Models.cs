@@ -15,6 +15,11 @@ namespace NetworkRecovery
         public bool CountryProcessGuard;
         // Process names only (no paths, no ".exe"); null means a pre-0.2.5 config and keeps the original two names.
         public string[] GuardProcessNames;
+        internal bool CanApplyGuardOnly(bool guardEnabled, bool listConfirmed, bool networkEdited)
+        {
+            return !networkEdited && (listConfirmed || guardEnabled != CountryProcessGuard);
+        }
+
         public int OfflineSeconds = 180;
         public int RepairSeconds = 60;
         public int StartupGraceSeconds = 300;
@@ -37,8 +42,8 @@ namespace NetworkRecovery
         public static double GraceDeadline(double uptime, int startupSeconds)
         { return uptime < startupSeconds ? startupSeconds : 0; }
 
-        public static bool ShouldRepair(double now, double failureSince, double graceDeadline, bool everOnline, int offlineSeconds)
-        { return now >= graceDeadline && ((!everOnline && graceDeadline > 0) || now - failureSince >= offlineSeconds); }
+        public static bool ShouldRepair(double now, double failureSince, double graceDeadline, bool startupInterrupted, int offlineSeconds)
+        { return now >= graceDeadline && ((!startupInterrupted && graceDeadline > 0) || now - failureSince >= offlineSeconds); }
 
         public static bool RequiresFirstRunConnectivityCheck(bool hasSavedConfiguration, Func<bool> isMonitorInstalled)
         {
